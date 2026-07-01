@@ -241,9 +241,7 @@ def test_reward_propagates_to_ancestor(terminal_check):
     g.add_and_node(parent=child_or,
                    reaction_smiles="CC(=O)CCOc1cncc(Cl)c1>>CC(=O)CCO.Clc1cncc(Cl)c1",
                    reactant_smiles=["CC(=O)CCO", "Clc1cncc(Cl)c1"])
-    # However your code triggers backprop — call it if it isn't automatic.
-    if hasattr(g, "backpropagate"):
-        g.backpropagate()
+    # backpropagate is called automatically inside add_and_node.
     assert parent.value != before or parent.visits > 1, (
         "ancestor value unchanged after a rewarded child was added — "
         "backprop is not propagating reward upward."
