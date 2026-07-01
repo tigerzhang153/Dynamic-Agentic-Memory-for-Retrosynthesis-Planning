@@ -1,0 +1,208 @@
+"""
+AND-OR graph — canonical node registry + solution predicate + AOT* evaluation.
+"""
+from __future__ import annotations
+from typing import Callable, Optional
+from .node import ORNode, ANDNode, canonicalize
+
+
+class AOGraph:
+    def __init__(self, target_smiles: str, building_blocks: set[str],
+                 reagents: set[str] | None = None,
+                 terminal_check: Optional[Callable[[str], bool]] = None,
+                 alpha: float = 1.0):
+        """terminal_check, when given, overrides building_blocks/reagents as the
+        stock-membership predicate (e.g. ZINC InChIKey lookup via
+        retro_mem.stock.in_stock_or_reagent) — see retro_mem.stock.get_terminal_check."""
+        self.building_blocks: set[str] = {
+            canonicalize(s) for s in building_blocks if canonicalize(s)
+        }
+        reagent_canon: set[str] = set()
+        if reagents:
+            reagent_canon = {
+                canonicalize(s) for s in reagents if canonicalize(s)
+            }
+        self.reagents: set[str] = reagent_canon
+        self.terminals: set[str] = self.building_blocks | self.reagents
+        self._terminal_check = terminal_check
+        self.alpha = alpha
+        root = ORNode(target_smiles)
+        self.root = root
+        self._or_nodes: dict[str, ORNode] = {root.canon: root}
+        self._and_nodes: list[ANDNode] = []
+        # Root is never marked terminal at construction — the target must always
+        # be decomposed by at least one retrosynthetic step, even if it happens
+        # to appear in the building-block stock (e.g. when using the ZINC stock
+        # which covers most commercially available compounds).
+
+    def is_terminal(self, canon: str) -> bool:
+        if self._terminal_check is not None:
+            return self._terminal_check(canon)
+        return canon in self.terminals
+
+    # ------------------------------------------------------------------
+    # Node access (ensures one OR node per canonical SMILES)
+    # ------------------------------------------------------------------
+    def get_or_create_or(self, smiles: str) -> ORNode:
+        canon = canonicalize(smiles)
+        if canon is None:
+            raise ValueError(f"Invalid SMILES: {smiles}")
+        if canon not in self._or_nodes:
+            node = ORNode(smiles)
+            self._or_nodes[canon] = node
+            if self.is_terminal(canon):
+                node.solved = True
+        return self._or_nodes[canon]
+
+    def _ancestors(self, or_node: ORNode) -> set[str]:
+        """Collect canonical SMILES of all ancestors of an OR node."""
+        ancestors: set[str] = set()
+        visited: set[str] = set()
+        stack = [or_node]
+        while stack:
+            node = stack.pop()
+            if node.canon in visited:
+                continue
+            visited.add(node.canon)
+            ancestors.add(node.canon)
+            for and_node in self._and_nodes:
+                if node in and_node.children and and_node.parent.canon not in visited:
+                    stack.append(and_node.parent)
+        return ancestors
+
+    def add_and_node(self, parent: ORNode, reaction_smiles: str,
+                     reactant_smiles: list[str]) -> Optional[ANDNode]:
+        """Add a reaction step; returns None if any reactant SMILES is invalid,
+        would create a cycle, or duplicates an already-tried reactant set for
+        this parent (order-independent — same disconnection re-proposed)."""
+        ancestors = self._ancestors(parent)
+
+        reactants = []
+        for s in reactant_smiles:
+            try:
+                r = self.get_or_create_or(s)
+            except ValueError:
+                return None
+            if r.canon in ancestors:
+                return None
+            reactants.append(r)
+
+        new_set = frozenset(r.canon for r in reactants)
+        for existing in parent.children:
+            if frozenset(c.canon for c in existing.children) == new_set:
+                return None
+
+        and_node = ANDNode(reaction_smiles=reaction_smiles, parent=parent,
+                           children=reactants)
+        parent.children.append(and_node)
+        self._and_nodes.append(and_node)
+        # Seed reward and propagate upward immediately so UCB can see the value.
+        self.backpropagate(and_node)
+        return and_node
+
+    # ------------------------------------------------------------------
+    # Evaluation — R(a) = α·f_avail(a) + (1-α)·f_chem(a)
+    # ------------------------------------------------------------------
+    def evaluate_and_node(self, node: ANDNode) -> float:
+        """Composite reward: R(a) = α·f_avail(a) + (1−α)·f_chem(a).
+
+        f_avail: fraction of reactant OR-nodes already in stock (terminal).
+        f_chem:  synthetic-complexity score.
+                 TODO: replace stub with SCScore when available.
+        """
+        if not node.children:
+            return 0.0
+
+        # f_avail: fraction of reactants that are terminal (purchasable) leaves
+        n_avail = sum(1 for c in node.children if self.is_terminal(c.canon))
+        f_avail = n_avail / len(node.children)
+
+        # f_chem stub — constant 0.5 until SCScore is integrated.
+        # With alpha=1.0 (default) this term has no effect.
+        f_chem = 0.5
+
+        return self.alpha * f_avail + (1.0 - self.alpha) * f_chem
+
+    # ------------------------------------------------------------------
+    # Solution check & value backprop (AOT*)
+    # ------------------------------------------------------------------
+    def backpropagate(self, node: ANDNode) -> None:
+        """Evaluate AND node, update value estimates, propagate solved status."""
+        # Evaluate and set reward
+        node.reward = self.evaluate_and_node(node)
+
+        # Update value: v̄ = (n * v̄ + R) / (n + 1)
+        node.value = (node.visits * node.value + node.reward) / (node.visits + 1)
+        node.visits += 1
+
+        # Boolean solved propagation
+        if all(c.solved for c in node.children):
+            node.solved = True
+            node.value = 1.0
+
+        # Propagate to parent OR node
+        parent = node.parent
+        if any(a.solved for a in parent.children):
+            parent.solved = True
+
+        # Recurse upward: update any AND node that has this OR node as a child
+        for a in self._and_nodes:
+            if parent in a.children and a is not node:
+                # Re-evaluate parent AND since a child OR's status may have changed
+                a.reward = self.evaluate_and_node(a)
+                a.value = (a.visits * a.value + a.reward) / (a.visits + 1)
+                a.visits += 1
+                if all(c.solved for c in a.children):
+                    a.solved = True
+                    a.value = 1.0
+                    a_parent = a.parent
+                    if any(child.solved for child in a_parent.children):
+                        a_parent.solved = True
+
+    def is_solved(self) -> bool:
+        return self.root.solved
+
+    def unsolved_or_nodes(self) -> list[ORNode]:
+        return [n for n in self._or_nodes.values() if not n.solved]
+
+    def expandable_and_nodes(self, max_depth: int = 10) -> list[ANDNode]:
+        """AND nodes that have unsolved reactants and are within depth budget."""
+        return [a for a in self._and_nodes
+                if not a.solved and a.unsolved_reactants()]
+
+    def extract_route(self) -> list[dict]:
+        """Extract the solved synthesis route as ordered steps (building blocks first).
+        Returns [] if the graph is not solved."""
+        if not self.is_solved():
+            return []
+
+        steps: list[dict] = []
+        visited: set[str] = set()
+
+        def _walk(or_node: ORNode):
+            if or_node.canon in visited:
+                return
+            visited.add(or_node.canon)
+            if self.is_terminal(or_node.canon):
+                return
+            for and_node in or_node.children:
+                if and_node.solved:
+                    for child in and_node.children:
+                        _walk(child)
+                    steps.append({
+                        "product": or_node.canon,
+                        "reactants": [c.canon for c in and_node.children],
+                        "reaction_smiles": and_node.reaction_smiles,
+                    })
+                    break
+
+        _walk(self.root)
+        return steps
+
+    def stats(self) -> dict:
+        return {
+            "or_nodes": len(self._or_nodes),
+            "and_nodes": len(self._and_nodes),
+            "solved": self.is_solved(),
+            "unsolved_molecules": len(self.unsolved_or_nodes()),
+        }
