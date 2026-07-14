@@ -124,33 +124,75 @@ class AOGraph:
         return self.alpha * f_avail + (1.0 - self.alpha) * f_chem
 
     # ------------------------------------------------------------------
+    # Dead-branch retirement (AOT* "mark non-expandable")
+    # ------------------------------------------------------------------
+    def kill_or_node(self, canon: str) -> None:
+        """Mark a molecule dead and propagate the consequence upward.
+
+        Called by the agent when a molecule has exhausted its distinct
+        disconnections without any leading to stock. Killing an OR node marks
+        every AND node that consumes it as dead; if that leaves a product OR
+        node with no live disconnection, the product is killed too, recursively.
+        Terminal (purchasable) and already-solved molecules are never killed.
+        """
+        or_node = self._or_nodes.get(canon)
+        if or_node is None or or_node.solved or or_node.dead:
+            return
+        if self.is_terminal(canon):
+            return
+        or_node.dead = True
+
+        for and_node in self._and_nodes:
+            if and_node.dead:
+                continue
+            if or_node in and_node.children:
+                and_node.dead = True
+                product = and_node.parent
+                if (product.children
+                        and all(a.dead for a in product.children)
+                        and not product.solved
+                        and not self.is_terminal(product.canon)):
+                    self.kill_or_node(product.canon)
+
+    def is_or_dead(self, canon: str) -> bool:
+        node = self._or_nodes.get(canon)
+        return node is not None and node.dead
+
+    # ------------------------------------------------------------------
     # Solution check & value backprop (AOT*)
     # ------------------------------------------------------------------
     def backpropagate(self, node: ANDNode) -> None:
-        """Evaluate AND node, update value estimates, propagate solved status."""
-        # Evaluate and set reward
-        node.reward = self.evaluate_and_node(node)
+        """Evaluate the newly added AND node, update its value, then propagate
+        both the value estimate and solved status up the ancestor chain.
 
-        # Update value: v̄ = (n * v̄ + R) / (n + 1)
+        Ancestors are visited once each (via _ancestors on the parent OR node),
+        avoiding the previous behaviour of re-visiting every AND node in the
+        graph on each call and inflating unrelated visit counts.
+        """
+        # Evaluate and set the new node's reward.
+        node.reward = self.evaluate_and_node(node)
         node.value = (node.visits * node.value + node.reward) / (node.visits + 1)
         node.visits += 1
 
-        # Boolean solved propagation
         if all(c.solved for c in node.children):
             node.solved = True
             node.value = 1.0
 
-        # Propagate to parent OR node
         parent = node.parent
         if any(a.solved for a in parent.children):
             parent.solved = True
 
-        # Recurse upward: update any AND node that has this OR node as a child
+        # Propagate up the ancestor chain of the parent OR node. Each ancestor
+        # AND node is updated exactly once with this reward signal.
+        ancestor_canons = self._ancestors(parent)
+        reward = node.reward
         for a in self._and_nodes:
-            if parent in a.children and a is not node:
-                # Re-evaluate parent AND since a child OR's status may have changed
-                a.reward = self.evaluate_and_node(a)
-                a.value = (a.visits * a.value + a.reward) / (a.visits + 1)
+            if a is node:
+                continue
+            # An AND node is on the ancestor chain if its product OR node is an
+            # ancestor of (or is) the parent we just modified.
+            if a.parent.canon in ancestor_canons:
+                a.value = (a.visits * a.value + reward) / (a.visits + 1)
                 a.visits += 1
                 if all(c.solved for c in a.children):
                     a.solved = True
@@ -163,12 +205,25 @@ class AOGraph:
         return self.root.solved
 
     def unsolved_or_nodes(self) -> list[ORNode]:
-        return [n for n in self._or_nodes.values() if not n.solved]
+        """Unsolved molecules that are still live (not retired as dead)."""
+        return [n for n in self._or_nodes.values()
+                if not n.solved and not n.dead]
 
     def expandable_and_nodes(self, max_depth: int = 10) -> list[ANDNode]:
-        """AND nodes that have unsolved reactants and are within depth budget."""
-        return [a for a in self._and_nodes
-                if not a.solved and a.unsolved_reactants()]
+        """AND nodes with unsolved reactants that are still expandable: not
+        solved, not dead, and with at least one unsolved reactant that is itself
+        not dead (i.e. a live subgoal remains)."""
+        out = []
+        for a in self._and_nodes:
+            if a.solved or a.dead:
+                continue
+            unsolved = a.unsolved_reactants()
+            if not unsolved:
+                continue
+            if all(r.dead for r in unsolved):
+                continue
+            out.append(a)
+        return out
 
     def extract_route(self) -> list[dict]:
         """Extract the solved synthesis route as ordered steps (building blocks first).
@@ -205,4 +260,5 @@ class AOGraph:
             "and_nodes": len(self._and_nodes),
             "solved": self.is_solved(),
             "unsolved_molecules": len(self.unsolved_or_nodes()),
+            "dead_molecules": sum(1 for n in self._or_nodes.values() if n.dead),
         }

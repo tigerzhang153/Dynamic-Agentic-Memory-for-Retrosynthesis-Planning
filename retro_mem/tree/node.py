@@ -1,0 +1,55 @@
+"""
+AND-OR tree node definitions.
+OR nodes = molecules, AND nodes = reactions.
+"""
+from __future__ import annotations
+from dataclasses import dataclass, field
+from typing import Optional
+from rdkit import Chem
+
+
+def canonicalize(smiles: str) -> Optional[str]:
+    mol = Chem.MolFromSmiles(smiles)
+    return Chem.MolToSmiles(mol) if mol else None
+
+
+@dataclass
+class ORNode:
+    """Molecule node. Solved iff in building blocks or all children solved.
+    Dead iff it has exhausted its distinct disconnections without reaching
+    stock (retired from the search frontier)."""
+    smiles: str
+    canon: str = field(init=False)
+    children: list["ANDNode"] = field(default_factory=list)   # alternative reactions
+    solved: bool = False
+    dead: bool = False
+    visits: int = 0
+
+    def __post_init__(self):
+        c = canonicalize(self.smiles)
+        if c is None:
+            raise ValueError(f"Invalid SMILES: {self.smiles}")
+        self.canon = c
+
+    def __hash__(self):
+        return hash(self.canon)
+
+    def __eq__(self, other):
+        return isinstance(other, ORNode) and self.canon == other.canon
+
+
+@dataclass
+class ANDNode:
+    """Reaction node. Solved iff every reactant OR-child is solved.
+    Dead iff any reactant OR-child is dead (this reaction can never complete)."""
+    reaction_smiles: str           # product>>reactant1.reactant2
+    parent: ORNode = field(repr=False)
+    children: list[ORNode] = field(default_factory=list)   # reactant OR nodes
+    solved: bool = False
+    dead: bool = False
+    visits: int = 0
+    value: float = 0.0             # UCB value estimate
+    reward: float = 0.0            # R(a) from evaluation
+
+    def unsolved_reactants(self) -> list[ORNode]:
+        return [c for c in self.children if not c.solved]

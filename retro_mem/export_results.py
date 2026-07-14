@@ -1,0 +1,88 @@
+"""
+Export experiment results to JSON and CSV.
+"""
+from __future__ import annotations
+import csv
+import json
+from datetime import datetime, timezone
+from pathlib import Path
+
+
+def export_results(
+    results: list[dict],
+    backend: str,
+    output_dir: str = "results",
+) -> tuple[Path, Path]:
+    """Export experiment results to JSON + CSV.
+
+    Args:
+        results: list of per-target dicts from run_stream()
+                 (must include 'graph' key from run_single for route extraction)
+        backend: identifier string (e.g. "llama", "gemini", "openrouter")
+        output_dir: directory to write files into
+
+    Returns:
+        (json_path, csv_path)
+    """
+    out = Path(output_dir)
+    out.mkdir(parents=True, exist_ok=True)
+
+    timestamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
+    base = f"{backend}_{timestamp}"
+
+    # --- JSON (full detail) ---
+    json_records = []
+    for r in results:
+        record = {
+            "name": r["name"],
+            "target_smiles": r.get("target_smiles", ""),
+            "solved": r["solved"],
+            "iterations": r["iterations"],
+            "store_size_after": r.get("store_size_after", 0),
+            "hit_rate": round(r.get("hit_rate", 0), 4),
+            "route": r.get("route", []),
+            "route_steps": len(r.get("route", [])),
+        }
+        json_records.append(record)
+
+    json_path = out / f"{base}.json"
+    json_path.write_text(json.dumps({
+        "backend": backend,
+        "timestamp": timestamp,
+        "summary": {
+            "total": len(json_records),
+            "solved": sum(1 for r in json_records if r["solved"]),
+            "avg_iterations": round(
+                sum(r["iterations"] for r in json_records) / max(1, len(json_records)), 2
+            ),
+        },
+        "targets": json_records,
+    }, indent=2))
+
+    # --- CSV (summary table) ---
+    csv_path = out / f"{base}.csv"
+    with open(csv_path, "w", newline="") as f:
+        writer = csv.writer(f)
+        writer.writerow([
+            "target", "smiles", "solved", "iterations", "route_steps",
+            "route_summary", "store_size", "hit_rate",
+        ])
+        for r in json_records:
+            route_summary = " → ".join(
+                f"{' + '.join(s['reactants'])} → {s['product']}"
+                for s in r["route"]
+            ) if r["route"] else ""
+            writer.writerow([
+                r["name"],
+                r["target_smiles"],
+                r["solved"],
+                r["iterations"],
+                r["route_steps"],
+                route_summary,
+                r["store_size_after"],
+                r["hit_rate"],
+            ])
+
+    print(f"\n[export] JSON: {json_path}")
+    print(f"[export] CSV:  {csv_path}")
+    return json_path, csv_path

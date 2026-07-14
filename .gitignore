@@ -1,0 +1,9 @@
+__pycache__/
+*.pyc
+*.egg-info/
+.DS_Store
+.env
+
+# large raw/ingested data and generated experiment outputs
+data/
+results/
