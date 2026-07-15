@@ -78,6 +78,8 @@ def run_stream(targets, memory=None, knowledge=None):
             "route": route,
             "store_size_after": memory.metrics()["store_size"],
             "hit_rate": memory.metrics()["hit_rate"],
+            "rejection_counts": r.get("rejection_counts", {}),
+            "exact_repeats": r.get("exact_repeats", 0),
         })
 
     print("\n--- Stream summary ---")

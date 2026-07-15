@@ -28,6 +28,32 @@ from dotenv import load_dotenv
 load_dotenv()
 
 
+# Ordered (needle, category) pairs — first substring match wins. Mirrors the
+# rejection-reason strings verify_step/_integrate_steps produce verbatim, so
+# categorization stays correct if those strings are ever reworded together.
+_REJECTION_CATEGORIES = [
+    ("invalid SMILES", "invalid_smiles"),
+    ("unresolvable chemical name", "unresolvable_name"),
+    ("invalid reactant SMILES", "invalid_smiles"),
+    ("invalid product SMILES", "invalid_smiles"),
+    ("reactant identical to product", "null_reaction"),
+    ("atom count imbalance", "atom_count_imbalance"),
+    ("incomplete coverage", "incomplete_coverage"),
+    ("leaving-group budget", "leaving_group_budget"),
+    ("no_corpus_precedent", "no_corpus_precedent"),
+    ("cycle detected", "cycle_or_duplicate"),
+    ("product not in graph scope", "out_of_scope"),
+    ("no reactants provided", "no_reactants"),
+]
+
+
+def _categorize_rejection(reason: str) -> str:
+    for needle, category in _REJECTION_CATEGORIES:
+        if needle in reason:
+            return category
+    return "other"
+
+
 def _ucb_select(and_nodes: list[ANDNode], c: float = 1.0) -> Optional[ANDNode]:
     if not and_nodes:
         return None
@@ -70,6 +96,8 @@ class RetroAgent:
         self._system_prompt = build_system_prompt(self.flags)
         self.iteration_log: list[dict] = []
         self._failures: dict[str, list[dict]] = {}
+        self._rejection_counts: dict[str, int] = {}
+        self._exact_repeats = 0
         self._stale_limit = 5
 
     def _compute_temperature(self, mol_canon: str, base: float = 0.3) -> float:
@@ -79,12 +107,16 @@ class RetroAgent:
 
     def solve(self, target_smiles: str) -> dict:
         self._failures = {}   # per-target: failures from a previous call must not bleed in
+        self._rejection_counts = {}
+        self._exact_repeats = 0
         graph = AOGraph(target_smiles, self.building_blocks,
                         reagents=self._reagent_smiles,
                         terminal_check=self.terminal_check)
         if graph.is_solved():
             return {"solved": True, "iterations": 0, "graph": graph, "route": [],
-                    "memory_metrics": self.memory.metrics()}
+                    "memory_metrics": self.memory.metrics(),
+                    "rejection_counts": dict(self._rejection_counts),
+                    "exact_repeats": self._exact_repeats}
 
         self._expand(graph, target_smiles)
 
@@ -121,8 +153,7 @@ class RetroAgent:
         route: list[dict] = []
         if graph.is_solved():
             route = graph.extract_route()
-            for step in route:
-                self.memory.mark_solved(step["product"], step["reactants"])
+            self._write_solved_memory(graph, route)
 
         return {
             "solved": graph.is_solved(),
@@ -130,12 +161,38 @@ class RetroAgent:
             "graph": graph,
             "route": route,
             "memory_metrics": self.memory.metrics(),
+            "rejection_counts": dict(self._rejection_counts),
+            "exact_repeats": self._exact_repeats,
         }
+
+    def _write_solved_memory(self, graph: AOGraph, route: list[dict]) -> None:
+        """Persist a newly solved graph to tier-2.
+
+        Subtree mode (flags.subtree_memory) admits one entry per solved OR
+        node reachable from the route — the full route rooted at the target,
+        plus every solved intermediate on its own — so a precedent for a
+        sub-molecule is retrievable even when it wasn't the search target.
+        Reaction mode (default) keeps the existing per-step mark_solved."""
+        if self.flags.subtree_memory:
+            roots = {step["product"] for step in route} | {graph.root.canon}
+            for root in roots:
+                subtree_steps = graph.extract_subtree(root)
+                if subtree_steps:
+                    self.memory.admit_subtree(
+                        root_smiles=root,
+                        steps=subtree_steps,
+                        source_target=graph.root.canon,
+                    )
+        else:
+            for step in route:
+                self.memory.mark_solved(step["product"], step["reactants"])
 
     def _record_failure(self, product_canon: str, reactants: list[str], reason: str):
         if product_canon not in self._failures:
             self._failures[product_canon] = []
         self._failures[product_canon].append({"reactants": reactants, "reason": reason})
+        category = _categorize_rejection(reason)
+        self._rejection_counts[category] = self._rejection_counts.get(category, 0) + 1
         print(f"  [rejected] {product_canon} >> {reactants}  — {reason}")
 
     def _expand(self, graph: AOGraph, molecule_smiles: str) -> None:
@@ -219,6 +276,25 @@ class RetroAgent:
                 print(f"  [skip] invalid product SMILES: {product}")
                 continue
 
+            # --- Exact-repeat guard on the RAW proposal, before resolution ---
+            # A malformed/unresolvable reactant string never reaches the
+            # resolved-set guard below (it `continue`s out first), so a model
+            # that re-proposes the identical bad SMILES burns a fresh failure
+            # slot every time instead of being recognized as a repeat. Catch
+            # that here by comparing raw strings directly.
+            raw_key = frozenset(r.strip() for r in raw_reactants)
+            prior_raw_sets = {
+                frozenset(str(r).strip() for r in f["reactants"])
+                for f in self._failures.get(product_canon, [])
+            }
+            if raw_key in prior_raw_sets:
+                print(f"  [exact repeat, dropped] {product_canon} >> {raw_reactants}")
+                self._exact_repeats += 1
+                for f in self._failures.get(product_canon, []):
+                    if frozenset(str(r).strip() for r in f["reactants"]) == raw_key:
+                        f["repeats"] = f.get("repeats", 0) + 1
+                continue
+
             # --- Resolve reactants (structural precursors) ---
             resolved, failed = resolve_reactants(raw_reactants, mode=mode)
             if failed:
@@ -233,9 +309,23 @@ class RetroAgent:
                     else:
                         still_failed.append(f)
                 if still_failed:
-                    self._record_failure(
-                        product_canon, raw_reactants,
-                        f"unresolvable reactant(s): {', '.join(still_failed)}")
+                    # Mode-specific diagnosis: in "smiles" mode the model was told
+                    # to emit SMILES, so a resolution failure IS an invalid-SMILES
+                    # syntax error (RDKit couldn't parse it) — say so explicitly
+                    # rather than "unresolvable", which reads like an unknown-
+                    # chemical problem and gives the model nothing to fix.
+                    if mode == "smiles":
+                        detail = (
+                            "invalid SMILES — RDKit could not parse (check valence, "
+                            "explicit hydrogens, and bracket-atom syntax): "
+                            f"{', '.join(still_failed)}"
+                        )
+                    else:
+                        detail = (
+                            "unresolvable chemical name (name lookup failed): "
+                            f"{', '.join(still_failed)}"
+                        )
+                    self._record_failure(product_canon, raw_reactants, detail)
                     continue
 
             # --- Resolve reagents (logged but never gated on) ---
@@ -257,6 +347,10 @@ class RetroAgent:
             }
             if resolved_set in prior_sets:
                 print(f"  [exact repeat, dropped] {product_canon} >> {resolved}")
+                self._exact_repeats += 1
+                for f in self._failures.get(product_canon, []):
+                    if frozenset(f["reactants"]) == resolved_set:
+                        f["repeats"] = f.get("repeats", 0) + 1
                 continue
 
             # --- Verify only reactants (reagents excluded from atom balance) ---
@@ -282,8 +376,9 @@ class RetroAgent:
 
             graph.backpropagate(and_node)
 
-            self.memory.admit(
-                product_smiles=product_canon,
-                reactant_smiles=reactants,
-                source_target=graph.root.canon,
-            )
+            if not self.flags.subtree_memory:
+                self.memory.admit(
+                    product_smiles=product_canon,
+                    reactant_smiles=reactants,
+                    source_target=graph.root.canon,
+                )

@@ -215,6 +215,64 @@ class TestExactRepeatDrop:
             agent._integrate_steps(graph, steps)
             mock_verify.assert_called_once()
 
+    def test_exact_repeat_increments_repeats_on_matching_entry(self):
+        agent = self._make_agent()
+        agent._failures[TARGET] = [{"reactants": [R1, R2], "reason": "prior failure"}]
+        graph = AOGraph(TARGET, {R1, R2})
+
+        steps = [{"product": TARGET, "reactants": [R1, R2]}]
+        with patch("retro_mem.agent.loop_mistral.verify_step") as mock_verify:
+            agent._integrate_steps(graph, steps)
+            mock_verify.assert_not_called()
+
+        assert agent._failures[TARGET][0]["repeats"] == 1
+
+    def test_repeats_accumulates_across_multiple_exact_repeats(self):
+        agent = self._make_agent()
+        agent._failures[TARGET] = [{"reactants": [R1, R2], "reason": "prior failure"}]
+        graph = AOGraph(TARGET, {R1, R2})
+        steps = [{"product": TARGET, "reactants": [R1, R2]}]
+
+        with patch("retro_mem.agent.loop_mistral.verify_step"):
+            agent._integrate_steps(graph, steps)
+            agent._integrate_steps(graph, steps)
+            agent._integrate_steps(graph, steps)
+
+        assert agent._failures[TARGET][0]["repeats"] == 3
+
+    def test_repeats_only_increments_matching_reactant_set(self):
+        """A repeat of set A must not bump the repeats count on an unrelated
+        failure entry for a different set on the same molecule."""
+        agent = self._make_agent()
+        novel_r = _c("O=C(F)c1ccccc1")
+        agent._failures[TARGET] = [
+            {"reactants": [R1, R2], "reason": "prior A"},
+            {"reactants": [novel_r, R2], "reason": "prior B"},
+        ]
+        graph = AOGraph(TARGET, {R1, R2})
+        steps = [{"product": TARGET, "reactants": [R1, R2]}]
+
+        with patch("retro_mem.agent.loop_mistral.verify_step"):
+            agent._integrate_steps(graph, steps)
+
+        assert agent._failures[TARGET][0]["repeats"] == 1
+        assert agent._failures[TARGET][1].get("repeats", 0) == 0
+
+    def test_repeats_surfaces_in_rejection_block(self):
+        """End-to-end: the repeats count set by the exact-repeat guard must
+        make current_mol_rejection_block emit the escalation line."""
+        agent = self._make_agent()
+        agent._failures[TARGET] = [{"reactants": [R1, R2], "reason": "prior failure"}]
+        graph = AOGraph(TARGET, {R1, R2})
+        steps = [{"product": TARGET, "reactants": [R1, R2]}]
+
+        with patch("retro_mem.agent.loop_mistral.verify_step"):
+            agent._integrate_steps(graph, steps)
+            agent._integrate_steps(graph, steps)
+
+        block = current_mol_rejection_block(TARGET, agent._failures, AblationFlags())
+        assert "re-proposed 2x AFTER rejection" in block
+
 
 # ── Per-target failure isolation ──────────────────────────────────────
 

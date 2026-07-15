@@ -28,8 +28,10 @@ Checks, in order of cheapness:
 
 Returns (admitted: bool, outcome: str, reactants: list[str]).
 
-Rejection-reason strings for checks 1-5 are preserved verbatim so existing
-log parsers ("incomplete coverage", "atom count imbalance", ...) keep working.
+Rejection-reason strings for checks 1-5 keep their original prefix verbatim
+so existing log parsers ("incomplete coverage", "atom count imbalance", ...)
+keep working; check 4 appends a best-effort SMILES of the uncovered atoms
+after that prefix so the policy sees WHAT is missing, not just a count.
 Tier-2/3 admissions are tagged in the outcome when no corpus gate is present
 ("ok:no_gate(tier2)") and logged otherwise, so relaxed-gate admissions can be
 audited after a run.
@@ -98,7 +100,7 @@ def _disjoint_coverage(
     ring_consistency: bool = False,
     min_self_coverage: float = 0.0,
 ):
-    """Returns (prod_heavy, covered). covered == -1 signals a spectator
+    """Returns (prod_heavy, covered, claimed). covered == -1 signals a spectator
     reactant under the self-coverage floor (hard reject for that tier)."""
     prod_heavy = prod_mol.GetNumHeavyAtoms()
     claimed: set[int] = set()
@@ -110,7 +112,7 @@ def _disjoint_coverage(
         if min_self_coverage:
             self_cov = res.numAtoms / max(r.GetNumHeavyAtoms(), 1)
             if self_cov < min_self_coverage:
-                return prod_heavy, -1
+                return prod_heavy, -1, claimed
         patt = Chem.MolFromSmarts(res.smartsString)
         if patt is None:
             continue
@@ -124,31 +126,31 @@ def _disjoint_coverage(
             if len(novel) > len(best_novel):
                 best_novel = novel
         claimed |= best_novel
-    return prod_heavy, len(claimed)
+    return prod_heavy, len(claimed), claimed
 
 
 def _tiered_coverage(prod_mol, reactant_mols):
-    """Run tiers 1 -> 2 -> 3; return (passed, tier, covered, prod_heavy).
-    On failure, covered/prod_heavy are the TIER-1 numbers so the rejection
-    string matches the original gate's output byte-for-byte."""
-    prod_heavy, covered_t1 = _disjoint_coverage(
+    """Run tiers 1 -> 2 -> 3; return (passed, tier, covered, prod_heavy, claimed).
+    On failure, covered/prod_heavy/claimed are the TIER-1 numbers so the
+    rejection string matches the original gate's output byte-for-byte."""
+    prod_heavy, covered_t1, claimed_t1 = _disjoint_coverage(
         prod_mol, reactant_mols,
         bond_compare=rdFMCS.BondCompare.CompareOrder,
         ring_only=True,
     )
     if covered_t1 >= prod_heavy:
-        return True, 1, covered_t1, prod_heavy
+        return True, 1, covered_t1, prod_heavy, claimed_t1
 
-    _, covered_t2 = _disjoint_coverage(
+    _, covered_t2, claimed_t2 = _disjoint_coverage(
         prod_mol, reactant_mols,
         bond_compare=rdFMCS.BondCompare.CompareOrder,
         ring_only=False,
         ring_consistency=True,
     )
     if covered_t2 >= prod_heavy:
-        return True, 2, covered_t2, prod_heavy
+        return True, 2, covered_t2, prod_heavy, claimed_t2
 
-    _, covered_t3 = _disjoint_coverage(
+    _, covered_t3, claimed_t3 = _disjoint_coverage(
         prod_mol, reactant_mols,
         bond_compare=rdFMCS.BondCompare.CompareAny,
         ring_only=False,
@@ -156,9 +158,23 @@ def _tiered_coverage(prod_mol, reactant_mols):
         min_self_coverage=_TIER3_MIN_SELF_COVERAGE,
     )
     if covered_t3 >= prod_heavy:
-        return True, 3, covered_t3, prod_heavy
+        return True, 3, covered_t3, prod_heavy, claimed_t3
 
-    return False, 0, covered_t1, prod_heavy
+    return False, 0, covered_t1, prod_heavy, claimed_t1
+
+
+def _uncovered_fragment_smiles(prod_mol, claimed: set[int]) -> str:
+    """Best-effort SMILES for the product atoms NOT tiled by any reactant —
+    lets the rejection message name what's missing instead of a bare count.
+    Returns "" if every atom is covered or fragment extraction fails (e.g. an
+    unusual valence state RDKit can't kekulize in isolation)."""
+    uncovered = sorted(set(range(prod_mol.GetNumAtoms())) - claimed)
+    if not uncovered:
+        return ""
+    try:
+        return Chem.MolFragmentToSmiles(prod_mol, atomsToUse=uncovered, canonical=True)
+    except Exception:
+        return ""
 
 
 # --------------------------------------------------------------------------- #
@@ -209,11 +225,14 @@ def verify_step(
         ), []
 
     # 4. Coverage — tiered (strict -> ring-relaxed -> bond-order-relaxed)
-    passed, tier, covered, prod_heavy = _tiered_coverage(prod_mol, reactant_mols)
+    passed, tier, covered, prod_heavy, claimed = _tiered_coverage(prod_mol, reactant_mols)
     if not passed:
+        frag = _uncovered_fragment_smiles(prod_mol, claimed)
+        frag_note = f" — unaccounted-for atoms form: {frag}" if frag else ""
         return False, (
             f"incomplete coverage: reactant fragments tile only {covered}/"
             f"{prod_heavy} product atoms (disconnection does not assemble target)"
+            f"{frag_note}"
         ), []
     if tier > 1:
         _log.info(

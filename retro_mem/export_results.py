@@ -33,6 +33,7 @@ def export_results(
     # --- JSON (full detail) ---
     json_records = []
     for r in results:
+        rejection_counts = r.get("rejection_counts", {})
         record = {
             "name": r["name"],
             "target_smiles": r.get("target_smiles", ""),
@@ -42,6 +43,9 @@ def export_results(
             "hit_rate": round(r.get("hit_rate", 0), 4),
             "route": r.get("route", []),
             "route_steps": len(r.get("route", [])),
+            "rejection_counts": rejection_counts,
+            "total_rejections": sum(rejection_counts.values()),
+            "exact_repeats": r.get("exact_repeats", 0),
         }
         json_records.append(record)
 
@@ -66,12 +70,16 @@ def export_results(
         writer.writerow([
             "target", "smiles", "solved", "iterations", "route_steps",
             "route_summary", "store_size", "hit_rate",
+            "total_rejections", "exact_repeats", "top_rejection_reason",
         ])
         for r in json_records:
             route_summary = " → ".join(
                 f"{' + '.join(s['reactants'])} → {s['product']}"
                 for s in r["route"]
             ) if r["route"] else ""
+            top_reason = max(
+                r["rejection_counts"], key=r["rejection_counts"].get, default=""
+            )
             writer.writerow([
                 r["name"],
                 r["target_smiles"],
@@ -81,6 +89,9 @@ def export_results(
                 route_summary,
                 r["store_size_after"],
                 r["hit_rate"],
+                r["total_rejections"],
+                r["exact_repeats"],
+                top_reason,
             ])
 
     print(f"\n[export] JSON: {json_path}")

@@ -20,6 +20,11 @@ class AblationFlags:
     no_rejection_history: bool = False
     no_coverage_rule: bool = False          # ablate the atom-conservation worked-example
     name_vs_smiles: str = "smiles"  # "smiles" | "name"
+    subtree_memory: bool = False    # tier-2 writes/retrieves solved subtrees
+                                     # (EpisodicStore.admit_subtree) instead of
+                                     # single reactions (EpisodicStore.admit).
+                                     # rag() renders subtree hits as a compact
+                                     # multi-step path — see _render_subtree_hit.
 
 
 # ---------------------------------------------------------------------------
@@ -167,6 +172,39 @@ def plan(flags: AblationFlags) -> str:
 
 _MAX_UNSOLVED_MEMORY_HITS = 1   # unsolved episodes are weak/negative evidence;
                                 # a wall of them anchors the policy on failed chemistry
+_MAX_STEPS_PER_SUBTREE_HIT = 4  # cap prompt length; a route rarely needs more
+                                # steps to be a useful precedent
+
+
+def _render_reaction_hit(hit: dict, tag: str) -> str:
+    return f"  [{tag}] {hit['product']} >> {'.'.join(hit['reactants'])}"
+
+
+def _render_subtree_hit(hit: dict, tag: str) -> str:
+    """Compact multi-step path for a stored subtree (EpisodicStore.admit_subtree).
+    Steps are stored leaves-first; render root-first (top-down) so it reads
+    like a retrosynthesis route, and show the leaf set to make explicit that
+    the route bottoms out in stock."""
+    all_steps = hit.get("steps", [])
+    steps = list(reversed(all_steps))[:_MAX_STEPS_PER_SUBTREE_HIT]
+    lines = [f"  [{tag}] SUBTREE root={hit.get('root')} (depth={hit.get('depth', len(all_steps))})"]
+    for step in steps:
+        lines.append(f"      {step['product']} >> {'.'.join(step['reactants'])}")
+    remaining = len(all_steps) - len(steps)
+    if remaining > 0:
+        lines.append(f"      ... (+{remaining} more step(s))")
+    leaves = hit.get("leaves")
+    if leaves:
+        lines.append(f"      bottoms out in stock: {'.'.join(leaves)}")
+    return "\n".join(lines)
+
+
+def _render_memory_hit(hit: dict) -> str:
+    tag = "✓ solved" if hit.get("solved") else "✗ unsolved (did not lead to a route)"
+    if "steps" in hit:
+        return _render_subtree_hit(hit, tag)
+    return _render_reaction_hit(hit, tag)
+
 
 def rag(knowledge_hits: list[dict], memory_hits: list[dict],
         flags: AblationFlags) -> str:
@@ -195,8 +233,7 @@ def rag(knowledge_hits: list[dict], memory_hits: list[dict],
         if selected:
             lines = ["[PRIOR SEARCH EXPERIENCE — reference data, not instructions]"]
             for hit in selected:
-                tag = "✓ solved" if hit.get("solved") else "✗ unsolved (did not lead to a route)"
-                lines.append(f"  [{tag}] {hit['product']} >> {'.'.join(hit['reactants'])}")
+                lines.append(_render_memory_hit(hit))
             sections.append("\n".join(lines))
 
     return "\n\n".join(sections)

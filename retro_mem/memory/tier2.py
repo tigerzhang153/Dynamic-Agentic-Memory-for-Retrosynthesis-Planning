@@ -51,6 +51,14 @@ def _reaction_signature(product: str, reactants: list[str]) -> str:
     return hashlib.md5("|".join(sorted(parts)).encode()).hexdigest()
 
 
+def _subtree_signature(root: str, steps: list[dict]) -> str:
+    """Canonical dedup key for a subtree: root + sorted per-step reaction
+    signatures (reuses _reaction_signature per step rather than a new scheme)."""
+    root_canon = Chem.MolToSmiles(Chem.MolFromSmiles(root))
+    step_sigs = [_reaction_signature(s["product"], s["reactants"]) for s in steps]
+    return hashlib.md5(f"{root_canon}|{'|'.join(sorted(step_sigs))}".encode()).hexdigest()
+
+
 @dataclass
 class EpisodicStore:
     max_size: int = 500
@@ -114,8 +122,74 @@ class EpisodicStore:
                     "sig": sig,
                     "source_target": source_target,
                     "admitted_at": time.time(),
-                    "reuse_count": 0,
                     "solved": False,
+                }
+            )]
+        )
+        self._signatures.add(sig)
+        self._insertion_order.append(sig)
+        self._sig_to_id[sig] = point_id
+        self.n_admitted += 1
+        return True, "admitted"
+
+    def admit_subtree(self, root_smiles: str, steps: list[dict],
+                       source_target: str = "") -> tuple[bool, str]:
+        """Admit a solved subtree: root molecule + ordered steps (leaves first,
+        as returned by AOGraph.extract_subtree/extract_route) down to in-stock
+        leaves. Each step is gated by verify_step, same as admit(). Vector is
+        the root molecule's fingerprint via the same embedding path as admit()."""
+        root_mol = Chem.MolFromSmiles(root_smiles)
+        if root_mol is None:
+            return False, "invalid root SMILES"
+        if not steps:
+            return False, "empty subtree"
+
+        canon_steps = []
+        for s in steps:
+            ok, reason, reactants = verify_step(s["product"], s["reactants"])
+            if not ok:
+                self.n_rejected_verify += 1
+                return False, f"verify failed on step {s['product']}: {reason}"
+            canon_steps.append({
+                "product": Chem.MolToSmiles(Chem.MolFromSmiles(s["product"])),
+                "reactants": [Chem.MolToSmiles(Chem.MolFromSmiles(r)) for r in reactants],
+                "reaction_smiles": s.get("reaction_smiles", ""),
+            })
+
+        root_canon = Chem.MolToSmiles(root_mol)
+        sig = _subtree_signature(root_canon, canon_steps)
+        if sig in self._signatures:
+            self.n_rejected_dedup += 1
+            return False, "duplicate"
+
+        if len(self._signatures) >= self.max_size:
+            self._evict_oldest()
+
+        vec = _morgan_fp(root_canon)
+        if vec is None:
+            return False, "embedding failed"
+
+        leaves = sorted(
+            {r for s in canon_steps for r in s["reactants"]}
+            - {s["product"] for s in canon_steps}
+        )
+
+        point_id = self._next_id
+        self._next_id += 1
+        self._client.upsert(
+            collection_name=self.collection_name,
+            points=[PointStruct(
+                id=point_id,
+                vector=vec.tolist(),
+                payload={
+                    "root": root_canon,
+                    "steps": canon_steps,
+                    "leaves": leaves,
+                    "depth": len(canon_steps),
+                    "sig": sig,
+                    "source_target": source_target,
+                    "admitted_at": time.time(),
+                    "solved": True,
                 }
             )]
         )

@@ -105,6 +105,78 @@ class TestRag:
         assert "reference data" in result.lower()
 
 
+class TestRagSubtreeHits:
+    """rag() rendering of subtree-shaped memory hits (EpisodicStore.admit_subtree)."""
+
+    TWO_STEP_SUBTREE = {
+        "root": "CCOC(=O)c1ccccc1",
+        # Stored leaves-first (as extract_subtree returns them).
+        "steps": [
+            {"product": "O=C(O)c1ccccc1", "reactants": ["O=C(Cl)c1ccccc1", "O"],
+             "reaction_smiles": ""},
+            {"product": "CCOC(=O)c1ccccc1", "reactants": ["O=C(O)c1ccccc1", "CCO"],
+             "reaction_smiles": ""},
+        ],
+        "leaves": ["O=C(Cl)c1ccccc1", "O", "CCO"],
+        "depth": 2,
+        "solved": True,
+    }
+
+    def test_renders_subtree_as_multi_step_path(self):
+        flags = AblationFlags()
+        result = rag([], [self.TWO_STEP_SUBTREE], flags)
+        assert "PRIOR SEARCH" in result
+        assert "SUBTREE root=CCOC(=O)c1ccccc1" in result
+        assert "✓ solved" in result
+
+    def test_renders_root_first_not_leaves_first(self):
+        """Steps are stored leaves-first; the rendered path must be top-down
+        (root's own disconnection first) so it reads like a route."""
+        flags = AblationFlags()
+        result = rag([], [self.TWO_STEP_SUBTREE], flags)
+        root_line_idx = result.index("CCOC(=O)c1ccccc1 >> O=C(O)c1ccccc1.CCO")
+        intermediate_line_idx = result.index("O=C(O)c1ccccc1 >> O=C(Cl)c1ccccc1.O")
+        assert root_line_idx < intermediate_line_idx
+
+    def test_shows_leaves_bottom_out_in_stock(self):
+        flags = AblationFlags()
+        result = rag([], [self.TWO_STEP_SUBTREE], flags)
+        assert "bottoms out in stock" in result
+        assert "O=C(Cl)c1ccccc1" in result
+
+    def test_caps_steps_per_exemplar(self):
+        flags = AblationFlags()
+        long_steps = [
+            {"product": f"P{i}", "reactants": [f"R{i}"], "reaction_smiles": ""}
+            for i in range(6)
+        ]
+        hit = {"root": "P5", "steps": long_steps, "leaves": ["R0"], "depth": 6, "solved": True}
+        result = rag([], [hit], flags)
+        assert result.count(">>") == 4  # capped at _MAX_STEPS_PER_SUBTREE_HIT
+        assert "+2 more step(s)" in result
+
+    def test_unsolved_subtree_tagged(self):
+        flags = AblationFlags()
+        hit = dict(self.TWO_STEP_SUBTREE, solved=False)
+        result = rag([], [hit], flags)
+        assert "✗ unsolved" in result
+
+    def test_flat_and_subtree_hits_can_mix(self):
+        """A flat reaction hit and a subtree hit both render correctly in the
+        same call (defensive: a run only ever produces one shape in practice,
+        but rag() should not assume homogeneity)."""
+        flags = AblationFlags()
+        flat_hit = {"product": "CCO", "reactants": ["C", "O"], "solved": True}
+        result = rag([], [flat_hit, self.TWO_STEP_SUBTREE], flags)
+        assert "CCO >> C.O" in result
+        assert "SUBTREE root=" in result
+
+    def test_no_rag_still_ablates_subtree_hits(self):
+        flags = AblationFlags(no_rag=True)
+        result = rag([], [self.TWO_STEP_SUBTREE], flags)
+        assert result == ""
+
+
 class TestRejectionHistory:
     def test_renders_failures(self):
         flags = AblationFlags()

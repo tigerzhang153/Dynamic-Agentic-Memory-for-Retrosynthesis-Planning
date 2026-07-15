@@ -230,28 +230,39 @@ class AOGraph:
         Returns [] if the graph is not solved."""
         if not self.is_solved():
             return []
+        return self.extract_subtree(self.root.canon)
+
+    def extract_subtree(self, root_canon: str) -> list[dict]:
+        """Extract ordered steps (building blocks first) for the solved subtree
+        rooted at an arbitrary OR node — the same bottom-up walk as
+        extract_route(), generalized to start below the graph root so an
+        intermediate that solved along the way can be enumerated on its own.
+        Returns [] if root_canon is unknown or not itself solved."""
+        or_node = self._or_nodes.get(root_canon)
+        if or_node is None or not or_node.solved:
+            return []
 
         steps: list[dict] = []
         visited: set[str] = set()
 
-        def _walk(or_node: ORNode):
-            if or_node.canon in visited:
+        def _walk(node: ORNode):
+            if node.canon in visited:
                 return
-            visited.add(or_node.canon)
-            if self.is_terminal(or_node.canon):
+            visited.add(node.canon)
+            if self.is_terminal(node.canon):
                 return
-            for and_node in or_node.children:
+            for and_node in node.children:
                 if and_node.solved:
                     for child in and_node.children:
                         _walk(child)
                     steps.append({
-                        "product": or_node.canon,
+                        "product": node.canon,
                         "reactants": [c.canon for c in and_node.children],
                         "reaction_smiles": and_node.reaction_smiles,
                     })
                     break
 
-        _walk(self.root)
+        _walk(or_node)
         return steps
 
     def stats(self) -> dict:
