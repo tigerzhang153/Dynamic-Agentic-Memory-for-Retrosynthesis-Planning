@@ -18,7 +18,7 @@ import requests
 import tables
 from rdkit import Chem
 
-from ..reagents import reagent_smiles_set
+from ..reagents import reagent_smiles_set, ionic_split_variant
 from ..tree.node import canonicalize
 
 # ---------------------------------------------------------------------------
@@ -200,12 +200,18 @@ def in_stock_or_reagent(smiles: str) -> bool:
     always-available allowlist.
 
     Allowlist and reagent checks run first (small in-memory sets, no ZINC
-    stock required).
+    stock required). A covalently-written salt (e.g. "[F][K]") is also
+    checked against its ionic-dissociated form ("[K+].[F-]") — see
+    reagents.ionic_split_variant — since REAGENT_FORMULAS stores salts
+    ionically and the two notations don't canonicalize to the same SMILES.
     """
     canon = canonicalize(smiles)
     if canon is not None and (
         canon in _ALWAYS_AVAILABLE_CANON or canon in reagent_smiles_set()
     ):
+        return True
+    variant = ionic_split_variant(smiles)
+    if variant is not None and variant in reagent_smiles_set():
         return True
     return in_stock(smiles)
 

@@ -8,7 +8,7 @@ from retro_mem.agent.loop_mistral import RetroAgent
 from retro_mem.export_results import export_results
 from retro_mem.stock import get_terminal_check
 
-TERMINAL_CHECK = get_terminal_check(use_zinc_stock=True)
+TERMINAL_CHECK = get_terminal_check(use_stock=True)
 
 
 TARGETS = [
@@ -44,7 +44,7 @@ def run_single(name, smiles, memory, knowledge=None, verbose=True):
         building_blocks=set(),
         memory=memory,
         knowledge=knowledge,
-        max_iterations=20,
+        max_iterations=50,
         terminal_check=TERMINAL_CHECK,
     )
     result = agent.solve(smiles)
@@ -53,6 +53,8 @@ def run_single(name, smiles, memory, knowledge=None, verbose=True):
         print(f"Solved:     {result['solved']}")
         print(f"Iterations: {result['iterations']}")
         print(f"Memory:     {result['memory_metrics']}")
+        print(f"Rejections: {result.get('rejection_counts', {})} "
+              f"(exact repeats: {result.get('exact_repeats', 0)})")
         if result['solved']:
             route = result['graph'].extract_route()
             print(f"Route ({len(route)} steps):")
@@ -70,14 +72,16 @@ def run_stream(targets, memory=None, knowledge=None):
     for name, smiles in targets:
         r = run_single(name, smiles, memory, knowledge=knowledge)
         route = r['graph'].extract_route() if r['solved'] else []
+        mm = r.get("memory_metrics", {})
         results.append({
             "name": name,
             "target_smiles": smiles,
             "solved": r["solved"],
             "iterations": r["iterations"],
             "route": route,
-            "store_size_after": memory.metrics()["store_size"],
-            "hit_rate": memory.metrics()["hit_rate"],
+            "store_size_after": mm.get("store_size", 0),
+            "hit_rate": mm.get("hit_rate", 0),
+            "memory_metrics": mm,
             "rejection_counts": r.get("rejection_counts", {}),
             "exact_repeats": r.get("exact_repeats", 0),
         })

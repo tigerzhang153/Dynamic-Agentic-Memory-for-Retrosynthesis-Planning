@@ -7,6 +7,7 @@ Static components (role, format, requirements, coverage rule) go in the system p
 One stitched prompt, one generation call.
 """
 from __future__ import annotations
+import re
 from dataclasses import dataclass, field
 
 
@@ -19,6 +20,7 @@ class AblationFlags:
     no_rag: bool = False
     no_rejection_history: bool = False
     no_coverage_rule: bool = False          # ablate the atom-conservation worked-example
+    no_smiles_rules: bool = False           # ablate the SMILES-validity worked-example
     name_vs_smiles: str = "smiles"  # "smiles" | "name"
     subtree_memory: bool = False    # tier-2 writes/retrieves solved subtrees
                                      # (EpisodicStore.admit_subtree) instead of
@@ -145,6 +147,62 @@ def coverage_rule(flags: AblationFlags) -> str:
     )
 
 
+def smiles_validity_rules(flags: AblationFlags) -> str:
+    """SMILES-syntax worked examples. Targets three recurring parse-failure
+    classes seen across runs — wrongly aromatizing a non-aromatic ring,
+    mismatched ring-closure digits, and gluing multiple species into one
+    reactant-list entry — that temperature escalation alone doesn't reliably
+    fix, because they're wrong beliefs about syntax, not under-explored
+    disconnection choices. Static — lives in the cacheable system prefix.
+
+    Examples are off-benchmark (gamma-butyrolactone, a sodium-phenoxide/
+    methanol mixture), matching coverage_rule()'s no-test-leakage discipline.
+    """
+    if flags.no_smiles_rules:
+        return ""
+    return (
+        "SMILES VALIDITY — five mistakes that make a proposal unparseable:\n"
+        "\n"
+        "1. Don't aromatize a ring that isn't aromatic. A ring is aromatic only if\n"
+        "  every atom in it is sp2 and part of one continuous conjugated pi system\n"
+        "  with the right electron count (e.g. benzene, pyridine, furan, pyrrole,\n"
+        "  thiophene and their fused analogs). A ring containing a saturated CH2, or\n"
+        "  a carbonyl carbon bonded to a ring oxygen (a lactone), is normally NOT\n"
+        "  aromatic — write it with explicit single/double bonds and uppercase atoms.\n"
+        "  BAD:  O=c1ccco1        (lactone forced into lowercase aromatic notation —\n"
+        "                          will fail to kekulize; RDKit cannot parse it)\n"
+        "  GOOD: O=C1CCCO1        (gamma-butyrolactone, written with explicit bonds)\n"
+        "\n"
+        "2. Every ring-closure digit must appear exactly twice in the string — once to\n"
+        "  open the ring, once to close it. Before responding, count each ring digit\n"
+        "  you used (especially after editing a copied fragment) and confirm each one\n"
+        "  appears twice in THIS string, not in some earlier version of it.\n"
+        "  BAD:  CC1CCC(=O)Cl     (digit '1' opened, never closed — invalid)\n"
+        "  GOOD: CC1CCC(=O)CC1    (digit '1' closed: a real 6-membered-ring ketone)\n"
+        "        or, if no ring was intended, drop the stray digit: CCCCC(=O)Cl\n"
+        "\n"
+        "3. Each entry in \"reactants\" must be exactly ONE molecule. Never join two\n"
+        "  different species with a dot inside a single list entry — a dot-joined\n"
+        "  string means one ion pair or salt, not \"these are two separate reactants\".\n"
+        "  If you have two distinct reactant molecules, give them as two list entries.\n"
+        "  BAD:  \"reactants\": [\"CO.[Na+].[O-]c1ccccc1\"]\n"
+        "  GOOD: \"reactants\": [\"CO\", \"Oc1ccccc1\"]\n"
+        "\n"
+        "4. A charged counterion (a lone [Cl-], [Br-], [Na+], [OH-], ...) is a\n"
+        "  SEPARATE species, joined with a dot — never write it as if a normal bond\n"
+        "  connects it onto the end of another atom's chain. An ion with an explicit\n"
+        "  bond has the wrong valence for its charge (an anion like Br- normally\n"
+        "  carries ZERO bonds) and will fail to parse.\n"
+        "  BAD:  O=C[P+](c1ccccc1)(c1ccccc1)[Br-]   (Br bonded onto the chain)\n"
+        "  GOOD: O=C[P+](c1ccccc1)(c1ccccc1).[Br-]  (bromide as its own ion, dot-joined)\n"
+        "\n"
+        "5. A formal charge (+ or -) can ONLY appear on an atom written inside\n"
+        "  brackets — never glue a bare + or - onto an unbracketed atom symbol.\n"
+        "  BAD:  CC(C)P+(C)C=O      (charge on a bare, unbracketed P)\n"
+        "  GOOD: CC(C)[P+](C)C=O    (same atom, charge written inside brackets)"
+    )
+
+
 def requirements(flags: AblationFlags) -> str:
     rules = []
     rules.append("1. Propose exactly ONE disconnection of the given product — not a multi-step route.")
@@ -152,7 +210,10 @@ def requirements(flags: AblationFlags) -> str:
     rules.append("3. The reaction must be plausible under known USPTO reaction chemistry.")
     rules.append("4. Preserve stereochemistry: do not drop or alter E/Z or chiral labels unless the disconnected bond is the stereocenter itself.")
     if flags.name_vs_smiles == "smiles":
-        rules.append("5. All SMILES must be valid, RDKit-parseable strings.")
+        smiles_rule = "5. All SMILES must be valid, RDKit-parseable strings."
+        if not flags.no_smiles_rules:
+            smiles_rule += " (see SMILES VALIDITY above)."
+        rules.append(smiles_rule)
     else:
         rules.append("5. Reactant names must be unambiguous IUPAC or common chemical names.")
     rules.append("6. Do NOT include reaction_smiles — it will be constructed automatically.")
@@ -316,6 +377,50 @@ def rejection_history(failures: dict[str, list[dict]],
     return "\n".join(lines)
 
 
+_COVERAGE_GAP_RE = re.compile(r"unaccounted-for atoms form:\s*(\S+)")
+_ATOM_IMBALANCE_RE = re.compile(
+    r"atom count imbalance: product has (\d+) heavy atoms, reactants total (\d+)"
+)
+
+
+def _coverage_gap_directive(reason: str) -> str | None:
+    """Turn a coverage/stoichiometry rejection reason into a concrete edit
+    instruction, when the reason names one specifically enough to act on.
+    Returns None otherwise (falls back to the generic "pick a different
+    bond" guidance already in current_mol_rejection_block).
+
+    Added after a 2026-07-19/20 before/after run showed the verifier's
+    rejection reason already NAMES the exact defect (a missing atom
+    fragment, or a short atom count) in the two reason categories behind
+    every stuck-on-repeat target observed so far (uspto_9/13/14 before a
+    prior fix; uspto_3/7/11/16 after it) — and the model kept re-submitting
+    the identical reactant set anyway. Naming the gap wasn't enough; this
+    spells out the edit."""
+    m = _COVERAGE_GAP_RE.search(reason)
+    if m:
+        frag = m.group(1)
+        return (
+            f"Your reactants are missing the fragment `{frag}` — either add a "
+            f"reactant (or an extra equivalent of one you already listed, given "
+            f"as its own separate entry) that supplies exactly that fragment, or "
+            f"disconnect a different bond so `{frag}` isn't left over. Do not "
+            f"resubmit the same reactant list unchanged."
+        )
+    m = _ATOM_IMBALANCE_RE.search(reason)
+    if m:
+        prod_n, react_n = int(m.group(1)), int(m.group(2))
+        short = prod_n - react_n
+        return (
+            f"Your reactants together are short {short} heavy atom"
+            f"{'s' if short != 1 else ''} versus the product ({react_n} vs {prod_n}). "
+            f"The most common cause is a missing SECOND equivalent of a reactant — "
+            f"e.g. a product with two identical substituents installed by the same "
+            f"reaction needs that reagent listed TWICE, as two separate entries in "
+            f"\"reactants\". Recount atom-for-atom before responding."
+        )
+    return None
+
+
 def current_mol_rejection_block(mol_canon: str, failures: dict[str, list[dict]],
                                 flags: AblationFlags, max_show: int = 8) -> str:
     """Fenced data block listing the current molecule's rejected reactant sets.
@@ -353,6 +458,75 @@ def current_mol_rejection_block(mol_canon: str, failures: dict[str, list[dict]],
         lines.append(line)
     lines.append("```")
 
+    # Repeated INVALID SMILES is a different failure mode than a repeated bad
+    # disconnection idea: re-sampling a syntax error doesn't fix it by chance,
+    # because it's a wrong belief about SMILES syntax, not an under-explored
+    # strategy — the generic "pick a different bond" framing above doesn't
+    # address it. Call it out on its own so the policy stops re-submitting
+    # the identical malformed string and re-derives it instead.
+    #
+    # Triggered two ways: an exact byte-for-byte repeat (repeats>=1), OR two
+    # or more DISTINCT invalid-SMILES failures for this molecule — a model
+    # that's wrong about a ring's aromaticity/closure typically doesn't
+    # retype the identical broken string, it retypes a slightly different
+    # broken variant each time (a different ring-closure digit ordering, a
+    # shuffled bracket) which never trips the exact-repeat guard at all but
+    # is the same underlying syntax mistake. Observed directly in run logs:
+    # a kekulization failure re-submitted three times with the ring-closure
+    # digits in a different order each call, never once flagged as a repeat.
+    invalid_fails = [f for f in shown if "invalid" in f["reason"].lower()]
+    invalid_repeats = (
+        invalid_fails
+        if len(invalid_fails) >= 2
+        else [f for f in invalid_fails if f.get("repeats", 0) >= 1]
+    )
+    if invalid_repeats:
+        lines.append(
+            "  You have re-submitted the exact same INVALID SMILES string above more "
+            "than once. Re-sampling will not make it valid by chance. Re-derive that "
+            "fragment atom-by-atom from scratch, checking aromaticity and ring-closure "
+            "digits (see SMILES VALIDITY) before you respond."
+        )
+
+    # A cycle rejection means the reactant is topologically forbidden for
+    # this product regardless of reagent — re-sampling with a different
+    # reducing/oxidizing agent can't fix it any more than re-sampling fixes
+    # invalid SMILES. Call it out immediately (unlike the invalid-SMILES
+    # callout above, this doesn't wait for a repeat) since the search has
+    # observed models retry the identical reverse-reaction idea across
+    # several sibling molecules in the same branch (e.g. bouncing an alcohol
+    # back to the aldehyde it was just reduced from).
+    cycle_fails = [f for f in shown if "cycle detected" in f["reason"].lower()]
+    if cycle_fails:
+        cyc_reactants = "; ".join(
+            _reactants_display(f["reactants"]) for f in cycle_fails
+        )
+        lines.append(
+            f"  CYCLE WARNING: {cyc_reactants} — using this as a reactant would "
+            "make the product depend on itself (this product was already made "
+            "FROM that molecule, or from something derived from it, earlier in "
+            "this search). That reactant is off-limits for this product no "
+            "matter what reagent, protecting group, or oxidation state you "
+            "pair it with — the problem is the topology, not the reagent. "
+            "Disconnect a genuinely different bond."
+        )
+
+    # Generic coverage/stoichiometry repeat callout — see _coverage_gap_directive
+    # docstring for why this exists. Skips invalid-SMILES and cycle failures,
+    # which already get their own more specific callout above.
+    for f in shown:
+        if f.get("repeats", 0) < 1:
+            continue
+        reason_lower = f["reason"].lower()
+        if "invalid" in reason_lower or "cycle detected" in reason_lower:
+            continue
+        directive = _coverage_gap_directive(f["reason"])
+        if directive:
+            lines.append(
+                f"  You already re-submitted {_reactants_display(f['reactants'])} "
+                f"after this exact rejection. {directive}"
+            )
+
     n_distinct = len(deduped)
     if n_distinct >= 3:
         lines.append(
@@ -369,8 +543,8 @@ def current_mol_rejection_block(mol_canon: str, failures: dict[str, list[dict]],
 # ---------------------------------------------------------------------------
 
 def build_system_prompt(flags: AblationFlags) -> str:
-    """Static prefix — role + format + coverage rule + plan + requirements.
-    Cacheable across turns."""
+    """Static prefix — role + format + coverage rule + SMILES validity rules +
+    plan + requirements. Cacheable across turns."""
     parts = []
 
     r = role(flags)
@@ -382,6 +556,10 @@ def build_system_prompt(flags: AblationFlags) -> str:
     cr = coverage_rule(flags)
     if cr:
         parts.append(cr)
+
+    sv = smiles_validity_rules(flags)
+    if sv:
+        parts.append(sv)
 
     p = plan(flags)
     if p:

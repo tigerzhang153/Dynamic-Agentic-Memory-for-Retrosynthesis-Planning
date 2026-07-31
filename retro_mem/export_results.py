@@ -34,6 +34,7 @@ def export_results(
     json_records = []
     for r in results:
         rejection_counts = r.get("rejection_counts", {})
+        memory_metrics = r.get("memory_metrics", {})
         record = {
             "name": r["name"],
             "target_smiles": r.get("target_smiles", ""),
@@ -46,6 +47,11 @@ def export_results(
             "rejection_counts": rejection_counts,
             "total_rejections": sum(rejection_counts.values()),
             "exact_repeats": r.get("exact_repeats", 0),
+            "memory_metrics": memory_metrics,
+            "memory_rejected_verify": memory_metrics.get("rejected_verify", 0),
+            "memory_rejected_dedup": memory_metrics.get("rejected_dedup", 0),
+            "memory_evicted": memory_metrics.get("evicted", 0),
+            "memory_admitted": memory_metrics.get("admitted", 0),
         }
         json_records.append(record)
 
@@ -71,6 +77,8 @@ def export_results(
             "target", "smiles", "solved", "iterations", "route_steps",
             "route_summary", "store_size", "hit_rate",
             "total_rejections", "exact_repeats", "top_rejection_reason",
+            "memory_rejected_verify", "memory_rejected_dedup", "memory_evicted",
+            "memory_admitted",
         ])
         for r in json_records:
             route_summary = " → ".join(
@@ -92,6 +100,10 @@ def export_results(
                 r["total_rejections"],
                 r["exact_repeats"],
                 top_reason,
+                r["memory_rejected_verify"],
+                r["memory_rejected_dedup"],
+                r["memory_evicted"],
+                r["memory_admitted"],
             ])
 
     print(f"\n[export] JSON: {json_path}")

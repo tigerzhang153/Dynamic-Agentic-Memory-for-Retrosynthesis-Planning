@@ -52,6 +52,12 @@ _MCS_TIMEOUT = 5
 _TIER3_MIN_SELF_COVERAGE = 0.6   # reactant must be >=60% consumed by its MCS
                                  # under CompareAny, else treated as spectator
 
+# Bare metals that commonly form organometallics by inserting into a C-X bond
+# (R-X + M -> R-M-X: Grignard/organolithium formation, halogen-metal exchange).
+# Mirrors the "Metals & metal reagents" entries in reagents.py.
+_METAL_INSERTION_ELEMENTS = {"Li", "Na", "K", "Mg", "Ca", "Zn", "Fe", "Cu"}
+_HALOGENS = {"F", "Cl", "Br", "I"}
+
 
 # --------------------------------------------------------------------------- #
 # Ring-consistency helper (directional)
@@ -129,8 +135,56 @@ def _disjoint_coverage(
     return prod_heavy, len(claimed), claimed
 
 
+def _metal_insertion_bridge(prod_mol, reactant_mols, claimed: set[int]) -> set[int]:
+    """Credit product atoms for a metal-insertion / halide-exchange step
+    (R-X + M -> R-[M]-X) that no MCS tiling tier can represent, because the
+    halogen's bonding PARTNER changes from a carbon in one reactant to a
+    metal atom supplied by an entirely different reactant — no single
+    reactant's substructure spans both sides of that new bond, so per-
+    reactant MCS tiling (tiers 1-3) can never cover the halogen atom.
+
+    Only fires for the specific shape this represents: a reactant that IS a
+    bare metal atom (0 bonds, element in _METAL_INSERTION_ELEMENTS), and an
+    uncovered product halogen directly bonded to that metal element in the
+    product (the metal atom itself may already be claimed — a lone-atom
+    reactant like [Mg] trivially self-matches under ordinary MCS tiling, so
+    only the halogen is typically left uncovered), where a *different*
+    reactant supplies a halogen of the matching element (the leaving group
+    the metal displaced). Returns the newly-creditable atom indices (empty
+    if the shape doesn't match)."""
+    uncovered = set(range(prod_mol.GetNumAtoms())) - claimed
+    new_credit: set[int] = set()
+
+    bare_metal_mols = [
+        m for m in reactant_mols
+        if m.GetNumHeavyAtoms() == 1
+        and m.GetAtomWithIdx(0).GetSymbol() in _METAL_INSERTION_ELEMENTS
+    ]
+    if not bare_metal_mols:
+        return new_credit
+    bare_metals = {m.GetAtomWithIdx(0).GetSymbol() for m in bare_metal_mols}
+
+    other_halogens: set[str] = set()
+    for m in reactant_mols:
+        if m in bare_metal_mols:
+            continue
+        for atom in m.GetAtoms():
+            if atom.GetSymbol() in _HALOGENS:
+                other_halogens.add(atom.GetSymbol())
+    if not other_halogens:
+        return new_credit
+
+    for idx in uncovered:
+        atom = prod_mol.GetAtomWithIdx(idx)
+        if atom.GetSymbol() not in _HALOGENS or atom.GetSymbol() not in other_halogens:
+            continue
+        if any(nbr.GetSymbol() in bare_metals for nbr in atom.GetNeighbors()):
+            new_credit.add(idx)
+    return new_credit
+
+
 def _tiered_coverage(prod_mol, reactant_mols):
-    """Run tiers 1 -> 2 -> 3; return (passed, tier, covered, prod_heavy, claimed).
+    """Run tiers 1 -> 2 -> 3 -> 4; return (passed, tier, covered, prod_heavy, claimed).
     On failure, covered/prod_heavy/claimed are the TIER-1 numbers so the
     rejection string matches the original gate's output byte-for-byte."""
     prod_heavy, covered_t1, claimed_t1 = _disjoint_coverage(
@@ -159,6 +213,13 @@ def _tiered_coverage(prod_mol, reactant_mols):
     )
     if covered_t3 >= prod_heavy:
         return True, 3, covered_t3, prod_heavy, claimed_t3
+
+    bridge = _metal_insertion_bridge(prod_mol, reactant_mols, claimed_t3)
+    if bridge:
+        claimed_t4 = claimed_t3 | bridge
+        covered_t4 = len(claimed_t4)
+        if covered_t4 >= prod_heavy:
+            return True, 4, covered_t4, prod_heavy, claimed_t4
 
     return False, 0, covered_t1, prod_heavy, claimed_t1
 

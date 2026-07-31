@@ -13,6 +13,26 @@ def canonicalize(smiles: str) -> Optional[str]:
     return Chem.MolToSmiles(mol) if mol else None
 
 
+def is_single_heavy_atom(canon_smiles: str) -> bool:
+    """True if `canon_smiles` has exactly one heavy (non-H) atom — a bare
+    ion or atom (Na+, F-, Ca+2, NH4+, a stray radical like [O]). Such a
+    species can never be further retrosynthetically decomposed — there is
+    nothing smaller for a reaction to disconnect it into — so it is
+    unconditionally terminal regardless of stock/reagent-list membership.
+
+    Template-mining systems (e.g. RetroRules' cofactor pruning) never emit
+    these as standalone reactants to begin with, because their templates are
+    extracted from real reaction records. Our LLM has no such constraint and
+    can freely invent one as a counterion byproduct of an otherwise-sound
+    disconnection (Ar-F -> Ar-Cl + [F-]), which then becomes an unsolvable
+    graph node — and a growing hand-maintained whitelist of "known" ions
+    doesn't generalize to the next one the model invents. This closed-form
+    check does.
+    """
+    mol = Chem.MolFromSmiles(canon_smiles)
+    return mol is not None and mol.GetNumHeavyAtoms() <= 1
+
+
 @dataclass
 class ORNode:
     """Molecule node. Solved iff in building blocks or all children solved.

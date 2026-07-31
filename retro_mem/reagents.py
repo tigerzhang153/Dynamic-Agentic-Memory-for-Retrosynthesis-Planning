@@ -119,11 +119,20 @@ REAGENT_FORMULAS: dict[str, str] = {
     "TMSCl":    "C[Si](C)(C)Cl",
     "BnBr":     "BrCc1ccccc1",
     "Boc2O":    "CC(C)(C)OC(=O)OC(=O)OC(C)(C)C",
+    "Boc-Cl":   "CC(C)(C)OC(=O)Cl",
     "CbzCl":    "O=C(Cl)OCc1ccccc1",
     # Wittig / ylides
     "CH2=PPh3": "C=P(c1ccccc1)(c1ccccc1)c1ccccc1",
     "Ph3P=CH2": "C=P(c1ccccc1)(c1ccccc1)c1ccccc1",
     "PPh3":     "P(c1ccccc1)(c1ccccc1)c1ccccc1",
+    # Boron reagents (Suzuki / Miyaura borylation) — the LLM frequently
+    # writes the paper-shorthand name instead of a real SMILES for these.
+    "B2pin2":   "CC1(C)OB(B2OC(C)(C)C(C)(C)O2)OC1(C)C",
+    "Bpin2":    "CC1(C)OB(B2OC(C)(C)C(C)(C)O2)OC1(C)C",
+    "HBpin":    "CC1(C)OBOC1(C)C",
+    "Bpin-H":   "CC1(C)OBOC1(C)C",
+    "B2(OH)4":  "OB(O)B(O)O",
+    "B2(OH)2":  "OB(O)B(O)O",
     # More solvents / conditions LLMs write
     "Et2O":     "CCOCC",
     "iPrOH":    "CC(C)O",
@@ -169,3 +178,42 @@ def reagent_smiles_set() -> set[str]:
                 out.add(Chem.MolToSmiles(mol))
         _REAGENT_SMILES = out
     return _REAGENT_SMILES
+
+
+# Alkali-metal salts (KF, NaI, ...) are stored above in their ionic-
+# dissociated form ("[K+].[F-]"), matching how a chemist would think of them.
+# LLMs frequently write the SAME salt as a covalent bond instead ("[F][K]")
+# — RDKit treats that as a chemically distinct species, so without
+# normalization the two notations silently fail to match the same terminal-
+# reagent entry, and the search tries to "synthesize" a salt it already knows
+# about from scratch (observed: a 49-iteration dead end deriving KF).
+#
+# Restricted to monovalent alkali metals only: a 1:1 metal:halide ionic split
+# is only charge-balanced for a +1 cation. Alkaline-earth metals (Mg, Ca, ...)
+# are divalent and would need a 1:2 split — deliberately excluded rather than
+# emitting a charge-imbalanced "[Mg+].[Br-]" for a case not seen in practice.
+_SALT_METALS = {"Li", "Na", "K", "Rb", "Cs"}
+_SALT_ANIONS = {"F", "Cl", "Br", "I"}
+
+
+def ionic_split_variant(smiles: str) -> str | None:
+    """For a covalently-written two-atom salt (alkali-metal-halide single
+    bond), return the canonical ionic-dissociated form so it can be matched
+    against REAGENT_FORMULAS entries. Returns None if `smiles` doesn't match
+    this narrow shape (exactly two atoms, one single bond, one alkali metal,
+    one halide)."""
+    mol = Chem.MolFromSmiles(smiles)
+    if mol is None or mol.GetNumAtoms() != 2 or mol.GetNumBonds() != 1:
+        return None
+    bond = mol.GetBondWithIdx(0)
+    if bond.GetBondType() != Chem.BondType.SINGLE:
+        return None
+    symbols = {a.GetSymbol() for a in mol.GetAtoms()}
+    metal = next((s for s in symbols if s in _SALT_METALS), None)
+    anion = next((s for s in symbols if s in _SALT_ANIONS), None)
+    if metal is None or anion is None or metal == anion:
+        return None
+    ionic = Chem.MolFromSmiles(f"[{metal}+].[{anion}-]")
+    if ionic is None:
+        return None
+    return Chem.MolToSmiles(ionic)

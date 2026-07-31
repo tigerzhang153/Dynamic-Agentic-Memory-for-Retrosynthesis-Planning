@@ -3,7 +3,15 @@ AND-OR graph — canonical node registry + solution predicate + AOT* evaluation.
 """
 from __future__ import annotations
 from typing import Callable, Optional
-from .node import ORNode, ANDNode, canonicalize
+from .node import ORNode, ANDNode, canonicalize, is_single_heavy_atom
+
+
+class GraphCycleError(Exception):
+    """Raised by add_and_node when a proposed reactant is an ancestor of the
+    product being disconnected — the disconnection would make the product
+    depend on itself. Kept distinct from the plain None-return "duplicate
+    reactant set" case so callers can report the two failure modes with
+    different, actionable messages instead of one conflated string."""
 
 
 class AOGraph:
@@ -36,6 +44,8 @@ class AOGraph:
         # which covers most commercially available compounds).
 
     def is_terminal(self, canon: str) -> bool:
+        if is_single_heavy_atom(canon):
+            return True
         if self._terminal_check is not None:
             return self._terminal_check(canon)
         return canon in self.terminals
@@ -72,9 +82,13 @@ class AOGraph:
 
     def add_and_node(self, parent: ORNode, reaction_smiles: str,
                      reactant_smiles: list[str]) -> Optional[ANDNode]:
-        """Add a reaction step; returns None if any reactant SMILES is invalid,
-        would create a cycle, or duplicates an already-tried reactant set for
-        this parent (order-independent — same disconnection re-proposed)."""
+        """Add a reaction step; returns None if any reactant SMILES is invalid
+        or duplicates an already-tried reactant set for this parent
+        (order-independent — same disconnection re-proposed). Raises
+        GraphCycleError if a reactant would be an ancestor of the product
+        (the disconnection would make the product depend on itself) — kept
+        distinct from the None-return cases so callers can report it with
+        its own actionable message."""
         ancestors = self._ancestors(parent)
 
         reactants = []
@@ -84,16 +98,44 @@ class AOGraph:
             except ValueError:
                 return None
             if r.canon in ancestors:
-                return None
+                raise GraphCycleError(
+                    f"reactant {r.canon!r} is an ancestor of product {parent.canon!r}"
+                )
             reactants.append(r)
 
         new_set = frozenset(r.canon for r in reactants)
         for existing in parent.children:
             if frozenset(c.canon for c in existing.children) == new_set:
+                if existing.dead and not existing.solved:
+                    # This exact disconnection was abandoned earlier — almost
+                    # always because ONE of its reactants died via an
+                    # unrelated cascade elsewhere in the graph (kill_or_node
+                    # propagates upward through every ancestor, not just the
+                    # branch that actually exhausted its budget), not because
+                    # this disconnection itself was ever shown to be wrong.
+                    # A model re-proposing it is offering the same good idea
+                    # again; permanently refusing it just because a shared
+                    # OR-node happened to die on some other path forces an
+                    # unwinnable "propose it -> duplicate-rejected" loop.
+                    # Revive it and its reactants instead of blocking.
+                    existing.dead = False
+                    for r in existing.children:
+                        r.dead = False
+                    self.backpropagate(existing)
+                    return existing
                 return None
 
         and_node = ANDNode(reaction_smiles=reaction_smiles, parent=parent,
                            children=reactants)
+        # A reactant reused from elsewhere in the graph may already be marked
+        # dead (exhausted under a DIFFERENT parent's cascade). This new
+        # disconnection needs it again — a molecule being unreachable via one
+        # abandoned path doesn't mean a different, fresher path to it should
+        # be born already unusable (expandable_and_nodes() would silently
+        # exclude it the moment every live reactant is dead, admitting the
+        # step but making it invisible to the search from that point on).
+        for r in reactants:
+            r.dead = False
         parent.children.append(and_node)
         self._and_nodes.append(and_node)
         # Seed reward and propagate upward immediately so UCB can see the value.
@@ -134,11 +176,21 @@ class AOGraph:
         every AND node that consumes it as dead; if that leaves a product OR
         node with no live disconnection, the product is killed too, recursively.
         Terminal (purchasable) and already-solved molecules are never killed.
+
+        The graph's root is exempt from ever being marked dead — it must
+        always remain eligible for a fresh disconnection attempt (see the
+        "root is never terminal" note in __init__), even once every
+        disconnection tried so far has dead-ended. Without this exemption, a
+        root whose only AND-node children all die would itself become
+        unreachable via unsolved_or_nodes(), permanently giving up on the
+        target instead of letting the search try a different bond.
         """
         or_node = self._or_nodes.get(canon)
         if or_node is None or or_node.solved or or_node.dead:
             return
         if self.is_terminal(canon):
+            return
+        if or_node is self.root:
             return
         or_node.dead = True
 

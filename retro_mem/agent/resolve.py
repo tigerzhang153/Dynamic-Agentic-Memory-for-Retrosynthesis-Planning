@@ -13,6 +13,7 @@ from typing import Optional
 from rdkit import Chem
 
 from ..reagents import REAGENT_FORMULAS
+from ..operators.sanitize_smiles import sanitize_smiles
 
 
 def _canonicalize(smiles: str) -> Optional[str]:
@@ -70,6 +71,20 @@ def resolve_species(identifier: str) -> Optional[str]:
 
     if identifier in REAGENT_FORMULAS:
         return _canonicalize(REAGENT_FORMULAS[identifier])
+
+    # Same shorthand/bare-hydrogen fixer applied to the product field in
+    # loop_mistral._integrate_steps — reactant strings previously skipped it
+    # entirely and went straight to OPSIN/PubChem, so formula-style mistakes
+    # ('O=CH2', 'O=CHCl', a bare '(H)' branch) that ARE mechanically fixable
+    # fell through to an "unresolvable name" lookup that could never succeed.
+    # Tried after REAGENT_FORMULAS so that dict's curated entries (e.g. the
+    # ionic '[Na+].[OH-]' for NaOH) win over sanitize_smiles's cruder
+    # covalent fallback for the same identifier.
+    sanitized = sanitize_smiles(identifier)
+    if sanitized != identifier:
+        canon = _canonicalize(sanitized)
+        if canon is not None:
+            return canon
 
     smiles = _resolve_opsin(identifier)
     if smiles is not None:

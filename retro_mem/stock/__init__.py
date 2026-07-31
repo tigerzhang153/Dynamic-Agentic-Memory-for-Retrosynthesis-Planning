@@ -1,9 +1,8 @@
 from .base import BUILDING_BLOCKS_DEBUG
-from .zinc_stock import (
-    ZINC_STOCK_URL,
-    ZINC_STOCK_MD5,
-    download_zinc_stock,
-    load_zinc_stock,
+from .inventory_stock import (
+    INVENTORY_SOURCE_PATH,
+    build_inventory_cache,
+    load_inventory_stock,
     init_stock,
     set_active_stock,
     in_stock,
@@ -13,10 +12,9 @@ from .zinc_stock import (
 
 __all__ = [
     "BUILDING_BLOCKS_DEBUG",
-    "ZINC_STOCK_URL",
-    "ZINC_STOCK_MD5",
-    "download_zinc_stock",
-    "load_zinc_stock",
+    "INVENTORY_SOURCE_PATH",
+    "build_inventory_cache",
+    "load_inventory_stock",
     "init_stock",
     "set_active_stock",
     "in_stock",

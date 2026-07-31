@@ -5,10 +5,11 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from retro_mem.memory.tier1 import KnowledgeStore
 from retro_mem.memory.tier2 import EpisodicStore
 from retro_mem.agent.loop_mistral import RetroAgent
+from retro_mem.agent.prompts import AblationFlags
 from retro_mem.export_results import export_results
 from retro_mem.stock import get_terminal_check
 
-TERMINAL_CHECK = get_terminal_check(use_zinc_stock=True)
+TERMINAL_CHECK = get_terminal_check(use_stock=True)
 
 
 TARGETS = [
@@ -34,7 +35,8 @@ TARGETS = [
     ("uspto_20", "O=c1c2cnccc2c(I)cn1Cc1ccccc1"),  # 15 atoms
 ]
 
-def run_single(name, smiles, memory, knowledge=None, verbose=True):
+
+def run_single(name, smiles, memory, knowledge=None, verbose=True, flags=None):
     if verbose:
         print(f"\n{'='*50}")
         print(f"Target: {name}  ({smiles})")
@@ -44,8 +46,9 @@ def run_single(name, smiles, memory, knowledge=None, verbose=True):
         building_blocks=set(),
         memory=memory,
         knowledge=knowledge,
-        max_iterations=20,
+        max_iterations=50,
         terminal_check=TERMINAL_CHECK,
+        flags=flags,
     )
     result = agent.solve(smiles)
 
@@ -53,6 +56,8 @@ def run_single(name, smiles, memory, knowledge=None, verbose=True):
         print(f"Solved:     {result['solved']}")
         print(f"Iterations: {result['iterations']}")
         print(f"Memory:     {result['memory_metrics']}")
+        print(f"Rejections: {result.get('rejection_counts', {})} "
+              f"(exact repeats: {result.get('exact_repeats', 0)})")
         if result['solved']:
             route = result['graph'].extract_route()
             print(f"Route ({len(route)} steps):")
@@ -62,29 +67,33 @@ def run_single(name, smiles, memory, knowledge=None, verbose=True):
 
     return result
 
-def run_stream(targets, memory=None, knowledge=None):
+def run_stream(targets, memory=None, knowledge=None, flags=None, backend="mistral"):
     if memory is None:
         memory = EpisodicStore(max_size=500)
 
     results = []
     for name, smiles in targets:
-        r = run_single(name, smiles, memory, knowledge=knowledge)
+        r = run_single(name, smiles, memory, knowledge=knowledge, flags=flags)
         route = r['graph'].extract_route() if r['solved'] else []
+        mm = r.get("memory_metrics", {})
         results.append({
             "name": name,
             "target_smiles": smiles,
             "solved": r["solved"],
             "iterations": r["iterations"],
             "route": route,
-            "store_size_after": memory.metrics()["store_size"],
-            "hit_rate": memory.metrics()["hit_rate"],
+            "store_size_after": mm.get("store_size", 0),
+            "hit_rate": mm.get("hit_rate", 0),
+            "memory_metrics": mm,
+            "rejection_counts": r.get("rejection_counts", {}),
+            "exact_repeats": r.get("exact_repeats", 0),
         })
 
     print("\n--- Stream summary ---")
     for r in results:
         print({k: v for k, v in r.items() if k != "route"})
 
-    export_results(results, backend="mistral")
+    export_results(results, backend=backend)
     return results
 
 if __name__ == "__main__":
@@ -96,4 +105,8 @@ if __name__ == "__main__":
         knowledge = KnowledgeStore(persist_dir=tier1_path)
         print(f"[tier1] Loaded knowledge store: {knowledge.stats()}")
 
-    run_stream(TARGETS, memory, knowledge=knowledge)
+    name_mode = "--name" in sys.argv
+    flags = AblationFlags(name_vs_smiles="name") if name_mode else None
+    backend = "mistral-name" if name_mode else "mistral"
+
+    run_stream(TARGETS, memory, knowledge=knowledge, flags=flags, backend=backend)
