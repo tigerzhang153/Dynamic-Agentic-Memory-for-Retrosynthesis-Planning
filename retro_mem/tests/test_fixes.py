@@ -87,19 +87,37 @@ class TestReagentDict:
 # ── Fix 1: reagent bypass in verification ──────────────────────────
 
 class TestReagentBypass:
+    """NOTE: verify_step's signature never accepts a `reagents` list at all —
+    reagents are excluded upstream, before this function is ever called (see
+    loop_mistral._integrate_steps). So "bypassing reagents" just means: a
+    normal, atom-complete reaction (no atom-donating species omitted) passes
+    verification regardless of whatever non-atom-donating reagents (a base,
+    a catalyst, a solvent) would accompany it in a full step listing.
+
+    The ORIGINAL versions of these two tests used product='O=C(Cl)c1ccccc1'
+    with only benzoic acid as the reactant — i.e. dropping SOCl2 entirely.
+    That's wrong under this codebase's own atom-donor rule (see
+    prompts.coverage_rule(): "SOCl2 DONATES the Cl, so it belongs in
+    reactants, not reagents") — SOCl2 supplies the product's Cl atom, so a
+    step omitting it correctly fails coverage. Replaced with reactions where
+    every product atom genuinely does have a reactant-side source.
+    """
+
     def test_step_not_rejected_for_reagents(self):
-        """A step with reagents like SOCl2 and KF should pass verification
-        when reagents are excluded from the reactant list."""
-        product = "O=C(Cl)c1ccccc1"
-        reactants = ["O=C(O)c1ccccc1"]
-        ok, reason = verify_step(product, reactants)
+        """A normal, atom-complete acylation should pass verification even
+        though real bases/solvents (never passed to verify_step) accompany
+        it in a full step listing."""
+        product = "O=C(Nc1ccccc1)C1CCNCC1"
+        reactants = ["Nc1ccccc1", "O=C(Cl)C1CCNCC1"]
+        ok, reason, _ = verify_step(product, reactants)
         assert ok, f"Step should pass with reagents excluded: {reason}"
 
     def test_atom_balance_ignores_reagents(self):
-        """Atom count balance must be computed over reactants only."""
-        product = "O=C(Cl)c1ccccc1"
-        reactants_only = ["O=C(O)c1ccccc1"]
-        ok, _ = verify_step(product, reactants_only)
+        """Atom count balance must be computed over reactants only, and must
+        pass for a normal, atom-complete esterification."""
+        product = "CCOC(=O)c1ccccc1"
+        reactants_only = ["CCO", "OC(=O)c1ccccc1"]
+        ok, _, _ = verify_step(product, reactants_only)
         assert ok
 
 

@@ -17,6 +17,13 @@ from ..operators.sanitize_smiles import sanitize_smiles
 
 
 def _canonicalize(smiles: str) -> Optional[str]:
+    # See tree.node.canonicalize's identical guard: RDKit treats internal
+    # whitespace as a "SMILES<space>Name" pair and silently parses only the
+    # part before the space — a malformed LLM reactant like
+    # "CCCCC COc1ccc(C(=O)O)cc1" would otherwise "resolve" to bare pentane
+    # instead of failing, planting a phantom node in the graph.
+    if any(c.isspace() for c in smiles):
+        return None
     mol = Chem.MolFromSmiles(smiles)
     if mol is None:
         return None

@@ -35,7 +35,7 @@ def _parse_reaction_smiles(rxn: str) -> tuple[list[str], list[str]]:
 def _iter_pb(path: Path) -> Iterator[ReactionRecord]:
     """Parse ORD protobuf files. Requires ord-schema."""
     try:
-        from ord_schema.proto import reaction_pb2
+        from ord_schema.proto import dataset_pb2
     except ImportError:
         raise ImportError(
             "ord-schema is required for .pb/.pb.gz files. "
@@ -46,7 +46,7 @@ def _iter_pb(path: Path) -> Iterator[ReactionRecord]:
     if path.suffix == ".gz":
         data = gzip.decompress(data)
 
-    dataset = reaction_pb2.Dataset()
+    dataset = dataset_pb2.Dataset()
     dataset.ParseFromString(data)
 
     for rxn in dataset.reactions:

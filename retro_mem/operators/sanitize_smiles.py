@@ -10,6 +10,9 @@ from rdkit import Chem
 _FORMULA_TO_SMILES = {
     "HO":    "O",
     "OH":    "O",
+    "OH[-]": "[OH-]",  # bare formula glued to a bracket-only charge instead of
+                        # one bracket atom — same mistake as smiles_validity_rules'
+                        # rule 5, just for hydroxide specifically (seen in logs).
     "H2O":   "O",
     "H2":    "[H][H]",
     "CH4":   "C",

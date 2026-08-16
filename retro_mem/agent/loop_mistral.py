@@ -25,9 +25,14 @@ from ..operators.sanitize_smiles import (
 )
 from ..operators.verify import verify_step
 from ..operators.template_apply import apply_template
+from ..operators.disconnect import (
+    DisconnectionError, apply_disconnection, atom_mapped_smiles,
+    disconnection_from_step,
+)
 from ..reagents import REAGENT_FORMULAS, reagent_smiles_set
 from .prompts import AblationFlags, build_system_prompt, build_user_prompt
 from .resolve import resolve_reactants, resolve_species
+from .smiles_corrector import correct_invalid_smiles
 
 from dotenv import load_dotenv
 load_dotenv()
@@ -99,6 +104,9 @@ class RetroAgent:
         flags: Optional[AblationFlags] = None,
         terminal_check: Optional[callable] = None,
         n_samples: int = 1,
+        use_smiles_corrector: bool = False,
+        chem_scorer: Optional[callable] = None,
+        alpha: float = 1.0,
     ):
         """terminal_check, when given, overrides building_blocks/reagents as the
         stock-membership predicate for AOGraph (e.g. retro_mem.stock.in_stock_or_reagent
@@ -116,9 +124,30 @@ class RetroAgent:
         on every single call) rather than silently capping it — confirmed by
         a full 20-target run where every target failed immediately with this
         error and zero real completions were ever obtained. Only raise this
-        if the account in use is confirmed to support it."""
+        if the account in use is confirmed to support it.
+
+        use_smiles_corrector: when a proposed product/reactant SMILES fails
+        to parse (and sanitize_smiles()'s fixed pattern table can't fix it),
+        run it through smiles_corrector.correct_invalid_smiles() — a bounded
+        LLM correct-then-verify loop (EMNLP 2025 "How to Make LLMs Generate
+        100% Valid Molecules?", Algorithm 1) — before giving up on it.
+        Off by default: it's an extra LLM call per invalid-SMILES failure,
+        and per that paper's own findings, LLM self-correction narrows
+        validity failures but is not a free win (it can drift from the
+        originally intended molecule) — verify_step() still gates whatever
+        it produces exactly as it would any other proposal, but this is
+        deliberately opt-in rather than always-on.
+
+        chem_scorer / alpha: passed straight through to AOGraph — a
+        molecule -> [0,1] proximity-to-goal score and the weight it carries
+        against the in-stock fraction. See AOGraph.evaluate_and_node and
+        retro_mem.operators.similarity. Defaults (None / 1.0) reproduce the
+        previous behaviour exactly; alpha MUST be < 1.0 for a scorer to have
+        any effect."""
         self.building_blocks = building_blocks
         self.terminal_check = terminal_check
+        self.chem_scorer = chem_scorer
+        self.alpha = alpha
         self._reagent_smiles = reagent_smiles_set()
         self.memory = memory or EpisodicStore()
         self.knowledge = knowledge
@@ -126,6 +155,7 @@ class RetroAgent:
         self.llm_model = llm_model
         self.branch_control = branch_control
         self.n_samples = n_samples
+        self.use_smiles_corrector = use_smiles_corrector
         self.flags = flags or AblationFlags()
         self._client = Mistral(api_key=os.environ["MISTRAL_API_KEY3"])
         self._system_prompt = build_system_prompt(self.flags)
@@ -133,6 +163,7 @@ class RetroAgent:
         self._failures: dict[str, list[dict]] = {}
         self._rejection_counts: dict[str, int] = {}
         self._exact_repeats = 0
+        self._retractions = 0
         self._expand_calls: dict[str, int] = {}
         self._stale_limit = 5     # _expand() calls allowed per molecule before giving up.
                                    # Tried raising this to 8 to give stuck molecules more
@@ -146,6 +177,13 @@ class RetroAgent:
                                    # sample away (uspto_8 went from 4 iterations/solved to 36
                                    # iterations/unsolved re-trying the same broken disconnection).
                                    # Reverted; re-tune only alongside evidence from an isolated run.
+        self._cycle_limit = 2     # cycle rejections allowed on one molecule before it
+                                   # is retired outright — see _cycle_trapped. Set to 2
+                                   # rather than 1 so a single unlucky proposal that
+                                   # happens to name an ancestor still gets one more
+                                   # try; a SECOND is evidence the molecule itself sits
+                                   # in a topological trap rather than that the policy
+                                   # guessed badly once.
         self._repeat_limit = 3    # raw exact-repeats allowed before giving up — safety
                                    # valve for a loop that never produces a new idea.
                                    # Was 6. Lowered after observing (2026-07-19/20
@@ -209,7 +247,33 @@ class RetroAgent:
         to arrive, so it should count the same way no matter how it's batched."""
         if self._expand_calls.get(canon, 0) >= self._stale_limit:
             return True
+        if self._cycle_trapped(canon):
+            return True
         return self._repeat_exhausted(canon)
+
+    def _cycle_trapped(self, canon: str) -> bool:
+        """True once a molecule has collected _cycle_limit cycle rejections.
+
+        A cycle means the reactant is topologically forbidden for this product
+        no matter what reagent is paired with it, so re-sampling cannot escape
+        — unlike a coverage or SMILES failure, there is nothing for the policy
+        to fix. It arises when a template graft installs a functional-group
+        interconversion in the direction that re-adds what the parent just
+        removed (observed on paroutes_n1_1: a graft proposed target -> its own
+        methyl ester, and the only sensible disconnection of that ester is back
+        to the acid, which is now an ancestor). The policy is right and the
+        graph says no, so it repeats until the repeat guard kills it — several
+        wasted calls to reach an outcome that was determined at the first
+        rejection.
+
+        The escape is retracting the node, not re-prompting it: see solve(),
+        where this triggers kill_or_node so the PARENT gets to pick a
+        different disconnection."""
+        cycles = sum(
+            1 for f in self._failures.get(canon, [])
+            if _categorize_rejection(f["reason"]) == "cycle"
+        )
+        return cycles >= self._cycle_limit
 
     def _repeat_exhausted(self, canon: str) -> bool:
         """True if a molecule has purely repeated itself past _repeat_limit
@@ -227,21 +291,38 @@ class RetroAgent:
         self._failures = {}   # per-target: failures from a previous call must not bleed in
         self._rejection_counts = {}
         self._exact_repeats = 0
+        self._retractions = 0
         self._expand_calls = {}
         graph = AOGraph(target_smiles, self.building_blocks,
                         reagents=self._reagent_smiles,
-                        terminal_check=self.terminal_check)
+                        terminal_check=self.terminal_check,
+                        alpha=self.alpha,
+                        chem_scorer=self.chem_scorer)
         if graph.is_solved():
             return {"solved": True, "iterations": 0, "graph": graph, "route": [],
                     "memory_metrics": self.memory.metrics(),
                     "rejection_counts": dict(self._rejection_counts),
-                    "exact_repeats": self._exact_repeats}
+                    "exact_repeats": self._exact_repeats,
+                    "retractions": self._retractions}
 
         self._expand(graph, target_smiles)
 
         for iteration in range(self.max_iterations):
             if graph.is_solved():
                 break
+
+            # Retire cycle-trapped molecules before selection, so the budget
+            # goes to the parent's alternative disconnections instead of being
+            # spent re-prompting a node whose correct answer the graph forbids
+            # (see _cycle_trapped). Done here rather than inside the rejection
+            # handler because killing an OR node mid-integration would
+            # invalidate the AND-node bookkeeping _integrate_steps is holding.
+            for or_node in list(graph.unsolved_or_nodes()):
+                if self._cycle_trapped(or_node.canon) and not graph.is_or_dead(or_node.canon):
+                    print(f"  [cycle-trapped] retiring {or_node.canon} — "
+                          f"{self._cycle_limit} cycle rejections, re-prompting "
+                          f"cannot escape a topological dead end")
+                    graph.kill_or_node(or_node.canon)
 
             expandable = graph.expandable_and_nodes()
             selected = _ucb_select(expandable) if expandable else None
@@ -304,6 +385,7 @@ class RetroAgent:
             "memory_metrics": self.memory.metrics(),
             "rejection_counts": dict(self._rejection_counts),
             "exact_repeats": self._exact_repeats,
+            "retractions": self._retractions,
         }
 
     def _write_solved_memory(self, graph: AOGraph, route: list[dict]) -> None:
@@ -350,13 +432,24 @@ class RetroAgent:
         # atom-mapped chemistry, not just an exemplar to imitate. Run it
         # against this molecule directly — any match is atom-balanced by
         # construction, sidestepping the invalid-SMILES/incomplete-coverage
-        # failure modes an LLM-generated proposal is prone to. Additive only:
-        # the LLM call below still always happens, so this can only add
-        # candidates, never remove the existing behavior.
+        # failure modes an LLM-generated proposal is prone to.
+        #
+        # Searched separately from knowledge_hits above, with a much wider
+        # net (top_k=8, min_similarity=0.3 vs 3/0.5): a template that fails
+        # to apply or fails verify_step costs nothing (verify_step is the
+        # safety net either way), so there's no reason to limit template
+        # mining to the same tight, high-precision slice that's right for
+        # the LLM's RAG context — that one stays narrow on purpose so the
+        # prompt isn't diluted with noisy few-shot examples.
+        template_hits = []
+        if self.knowledge:
+            template_hits = self.knowledge.retrieve(
+                molecule_smiles, top_k=8, min_similarity=0.3, rerank_pool=25,
+                source="retrorules",
+            )
+
         template_steps = []
-        for hit in knowledge_hits:
-            if hit.get("source") != "retrorules":
-                continue
+        for hit in template_hits:
             smarts = hit.get("template_smarts", "")
             if not smarts:
                 continue
@@ -368,13 +461,60 @@ class RetroAgent:
                 })
                 print(f"  [template-proposal] {molecule_smiles} >> {reactants}")
 
-        # Integrate template candidates immediately rather than folding them
-        # into combined_steps below — the LLM call further down has two
-        # early-return paths (parse/rate-limit failure) that would otherwise
-        # silently drop these along with the failed call, even though they
-        # never depended on the LLM succeeding.
-        if template_steps:
-            self._integrate_steps(graph, template_steps)
+        # Exact-match grafting: if a corpus record's product is the EXACT
+        # same molecule as the one being expanded (not just similar), that
+        # record's own reactant SMILES are a real, already-valid
+        # disconnection for THIS molecule — no LLM generation, and no SMARTS
+        # template needed either. This is the one case template_steps above
+        # can never cover: an ord/uspto-sourced hit carries no
+        # template_smarts (only retrorules hits do), so without this its
+        # exact precedent would only ever be shown as RAG context, never
+        # usable as a candidate in its own right. Checked against both hit
+        # lists gathered above — no extra retrieval call.
+        graft_steps = []
+        seen_graft_sets: set[frozenset] = set()
+        for hit in knowledge_hits + template_hits:
+            if canonicalize(hit.get("product", "")) != mol_canon:
+                continue
+            reactants = hit.get("reactants", [])
+            key = frozenset(reactants)
+            if not reactants or key in seen_graft_sets:
+                continue
+            seen_graft_sets.add(key)
+            graft_steps.append({
+                "product": molecule_smiles,
+                "reactants": reactants,
+                "reagents": [],
+            })
+            print(f"  [exact-match graft] {molecule_smiles} >> {reactants}  "
+                  f"(source={hit.get('source')})")
+
+        # Integrate grounded (template + graft) candidates immediately rather
+        # than folding them into combined_steps below — the LLM call further
+        # down has two early-return paths (parse/rate-limit failure) that
+        # would otherwise silently drop these along with the failed call,
+        # even though they never depended on the LLM succeeding.
+        grounded_accepted = 0
+        grounded_steps = template_steps + graft_steps
+        if grounded_steps:
+            grounded_accepted = self._integrate_steps(graph, grounded_steps)
+
+        if grounded_accepted > 0:
+            # A template- or exact-match-derived, already-valid disconnection
+            # landed in the graph for this molecule this call — skip the
+            # free-form LLM proposal entirely rather than asking it to
+            # (possibly-hallucinated) propose something for a node that's
+            # already covered. Saves tokens and removes hallucination surface
+            # exactly where a grounded alternative exists. Not a dead end for
+            # exploration diversity: a later UCB revisit re-runs this same
+            # template/graft search, which now yields only duplicate reactant
+            # sets (rejected as such by add_and_node) and so falls through to
+            # the LLM on that visit instead. _expand_calls is deliberately NOT
+            # incremented on this path — it tracks LLM attempts specifically,
+            # for the temperature ramp and _stale_limit/_exhausted() checks.
+            print(f"  [grounded-only] {molecule_smiles}: {grounded_accepted} "
+                  f"template/exact-match step(s) accepted, skipping LLM call")
+            return
 
         memory_hits = self.memory.retrieve(molecule_smiles, top_k=3)
 
@@ -384,10 +524,19 @@ class RetroAgent:
         # exhaustion check (_exhausted) both see calls-made in lockstep.
         temperature = self._compute_temperature(mol_canon)
         self._expand_calls[mol_canon] = self._expand_calls.get(mol_canon, 0) + 1
+        ancestor_path = graph.ancestor_path(mol_canon)
         prompt = build_user_prompt(
             tree_state, mol_ctx, knowledge_hits, memory_hits,
             failures=self._failures, flags=self.flags,
             molecule_canon=mol_canon,
+            molecule_mapped=atom_mapped_smiles(mol_canon),
+            ancestor_path=ancestor_path,
+            # Ancestors are excluded from the reuse list, not just from the
+            # chain: an ancestor OR-node can be solved via a SIBLING
+            # disconnection while this branch is still open, and listing it as
+            # "already available" would recommend exactly the reactant the
+            # cycle rule forbids two paragraphs earlier.
+            available=graph.available_molecules(exclude=set(ancestor_path) | {mol_canon}),
         )
 
         # Only send n= when actually requesting more than one completion —
@@ -449,6 +598,7 @@ class RetroAgent:
         # candidate no longer costs a full retry round-trip when another
         # candidate in the same call would have worked.
         combined_steps: list[dict] = []
+        retraction_reason: Optional[str] = None
         for choice in response.choices:
             raw = choice.message.content.strip()
             try:
@@ -461,29 +611,159 @@ class RetroAgent:
             except json.JSONDecodeError:
                 print(f"  [parse error] could not parse LLM response")
                 continue
+            if not self.flags.no_retraction and data.get("unsynthesizable"):
+                # Noted, not acted on yet. With n_samples>1 a sibling candidate
+                # in the same response may still have found a real
+                # disconnection, and an actual disconnection always beats a
+                # retraction — retracting is the fallback for when the molecule
+                # admits no chemistry at all, not a veto over its siblings.
+                retraction_reason = (
+                    str(data.get("rationale", "")).strip() or "no reason given"
+                )
             for step in data.get("steps", []):
                 print(f"  [proposal] {step.get('product')} >> {step.get('reactants')}")
                 combined_steps.append(step)
 
+        if retraction_reason is not None and not combined_steps:
+            self._retract(graph, mol_canon, retraction_reason)
+            return
+
         self._integrate_steps(graph, combined_steps)
+
+    def _retract(self, graph: AOGraph, mol_canon: str, reason: str) -> None:
+        """Act on the policy's "this molecule should not exist" verdict.
+
+        Retirement, not rejection: nothing was proposed to reject. kill_or_node
+        marks the molecule dead, which kills every AND node consuming it and,
+        if that leaves a product with no live disconnection, cascades upward —
+        exactly the unwind an artifact branch wants, since every step below the
+        bad disconnection was built on it. The root is exempt inside
+        kill_or_node, so the cascade bottoms out by handing the target back for
+        a different disconnection rather than forfeiting it.
+
+        Refusals are reported rather than silently swallowed: kill_or_node
+        no-ops on the root, on terminals and on already-solved nodes, and a
+        retraction that quietly did nothing would otherwise look identical in
+        the log to one that unwound half the graph.
+        """
+        if mol_canon == graph.root.canon:
+            print(f"  [retraction refused] {mol_canon} is the target — it must be "
+                  f"disconnected, not retracted")
+            return
+        if graph.is_terminal(mol_canon):
+            print(f"  [retraction refused] {mol_canon} is purchasable")
+            return
+
+        graph.kill_or_node(mol_canon)
+        if graph.is_or_dead(mol_canon):
+            self._retractions += 1
+            print(f"  [retracted] {mol_canon} — {reason}")
+        else:
+            print(f"  [retraction refused] {mol_canon} — {reason}")
 
     def _is_reagent(self, canon_smiles: str) -> bool:
         """Check if a resolved SMILES is a known reagent (not a structural reactant)."""
         return canon_smiles in self._reagent_smiles
 
-    def _integrate_steps(self, graph: AOGraph, steps: list[dict]) -> None:
+    def _call_llm_for_correction(self, system_prompt: str, user_prompt: str) -> str:
+        """Small, bounded auxiliary call used only by the SMILES post-hoc
+        corrector (agent/smiles_corrector.py) — separate from the main
+        disconnection-proposal call in _expand(), with its own low
+        token/temperature budget since this is a narrow syntax-repair task,
+        not creative search. Shares _last_call_time/_min_call_interval with
+        _expand() so it can't trip the same rate limit independently."""
+        elapsed = time.time() - self._last_call_time
+        if elapsed < self._min_call_interval:
+            time.sleep(self._min_call_interval - elapsed)
+        for attempt in range(3):
+            try:
+                response = self._client.chat.complete(
+                    model=self.llm_model,
+                    max_tokens=256,
+                    temperature=0.0,
+                    response_format=ResponseFormat(type="json_object"),
+                    messages=[
+                        {"role": "system", "content": system_prompt},
+                        {"role": "user", "content": user_prompt},
+                    ],
+                )
+                self._last_call_time = time.time()
+                return response.choices[0].message.content.strip()
+            except Exception as e:
+                if "429" in str(e) or "rate" in str(e).lower():
+                    wait = 15 * (attempt + 1)
+                    print(f"  [corrector rate limit] waiting {wait}s...")
+                    time.sleep(wait)
+                    self._min_call_interval = min(self._min_call_interval + 5, 30)
+                    self._last_call_time = time.time()
+                else:
+                    raise
+        raise RuntimeError("corrector: rate limit exceeded after retries")
+
+    def _integrate_steps(self, graph: AOGraph, steps: list[dict]) -> int:
+        """Returns the number of steps that became GENUINELY NEW AND-nodes —
+        passed verify_step, weren't a duplicate/cycle, and weren't merely a
+        revival of an already-tried-then-died disconnection (see graph.py's
+        add_and_node) — callers use this to tell "proposed" from "actual new
+        progress" (see _expand()'s grounded-only short-circuit; counting
+        revivals here would let a molecule whose only viable disconnection
+        keeps dying downstream loop forever without ever reaching the LLM)."""
         mode = self.flags.name_vs_smiles
+        accepted = 0
 
         for step in steps:
             product = step.get("product", "")
             raw_reactants = step.get("reactants", [])
             raw_reagents = step.get("reagents", [])
 
+            # --- Bond-indexed disconnection (preferred path) ---
+            # Derive the reactants with RDKit from the bond the policy named,
+            # instead of trusting it to retype the untouched scaffold — the
+            # single biggest source of rejections (see operators/disconnect.py).
+            # Indices are numbered against the CANONICAL product, which is what
+            # atom_mapped_smiles() was built from in _expand(), so resolve the
+            # product first and only then cut.
+            spec = (
+                None if self.flags.no_bond_disconnection
+                else disconnection_from_step(step)
+            )
+            if spec is not None:
+                mapped_product = sanitize_smiles(product)
+                mapped_canon = canonicalize(mapped_product)
+                if mapped_canon is None:
+                    print(f"  [skip] invalid product SMILES: {product}")
+                    continue
+                bonds, caps = spec
+                try:
+                    derived = apply_disconnection(mapped_canon, bonds, caps)
+                except DisconnectionError as exc:
+                    # A bad bond spec is a real failure of this proposal and
+                    # must consume a failure slot like any other, or the
+                    # policy can re-emit it forever. Keyed on the bond spec so
+                    # the repeat guard recognizes a resubmitted identical one.
+                    self._record_failure(
+                        mapped_canon, [f"bonds={bonds} caps={caps}"],
+                        f"invalid disconnection spec: {exc}",
+                    )
+                    continue
+                print(f"  [bond-disconnection] {mapped_canon} "
+                      f"break={bonds} caps={caps} >> {derived}")
+                raw_reactants = derived
+
             if not product or not raw_reactants:
                 continue
 
             product = sanitize_smiles(product)
             product_canon = canonicalize(product)
+            if product_canon is None and self.use_smiles_corrector:
+                corrected = correct_invalid_smiles(
+                    product, self._call_llm_for_correction,
+                    context=f"Product of a retrosynthetic disconnection (target: {graph.root.canon})",
+                )
+                if corrected is not None:
+                    print(f"  [corrected product SMILES] {product!r} -> {corrected!r}")
+                    product = corrected
+                    product_canon = corrected
             if product_canon is None:
                 print(f"  [skip] invalid product SMILES: {product}")
                 continue
@@ -520,6 +800,26 @@ class RetroAgent:
                         print(f"  [reclassify] '{f}' moved from reactants to reagents")
                     else:
                         still_failed.append(f)
+
+                if still_failed and self.use_smiles_corrector and mode == "smiles":
+                    # Only for genuine SMILES-syntax failures (mode=="smiles"
+                    # means the model was asked for SMILES, so a resolution
+                    # failure here is RDKit rejecting the string outright —
+                    # not a name-lookup miss, which correct_invalid_smiles()
+                    # has nothing to do with).
+                    still_broken = []
+                    for f in still_failed:
+                        corrected = correct_invalid_smiles(
+                            f, self._call_llm_for_correction,
+                            context=f"Reactant for disconnection of {product_canon}",
+                        )
+                        if corrected is not None:
+                            print(f"  [corrected reactant SMILES] {f!r} -> {corrected!r}")
+                            resolved.append(corrected)
+                        else:
+                            still_broken.append(f)
+                    still_failed = still_broken
+
                 if still_failed:
                     # Mode-specific diagnosis: in "smiles" mode the model was told
                     # to emit SMILES, so a resolution failure IS an invalid-SMILES
@@ -634,6 +934,21 @@ class RetroAgent:
             # stuck loop the graph-level revival was meant to fix.
             was_dead = [r for r in reactants if graph.is_or_dead(r)]
 
+            # Snapshot existing reactant-sets BEFORE add_and_node too — it may
+            # return a REVIVED dead-but-previously-accepted AND-node rather
+            # than a genuinely new one (see graph.py's add_and_node). Without
+            # this, `accepted` can't tell "new ground" from "the exact same
+            # dead end resurrected" — and the caller (_expand's grounded-only
+            # LLM short-circuit) needs that distinction: if a molecule's only
+            # viable disconnection keeps dying downstream and getting
+            # revived, counting the revival as "accepted" makes the search
+            # skip the LLM and re-graft that same dead disconnection forever,
+            # never trying anything else.
+            pre_existing_sets = {
+                frozenset(c.canon for c in existing.children)
+                for existing in parent_or.children
+            }
+
             try:
                 and_node = graph.add_and_node(parent_or, rxn_smiles, reactants)
             except GraphCycleError as e:
@@ -647,6 +962,9 @@ class RetroAgent:
                 self._expand_calls.pop(canon, None)
 
             graph.backpropagate(and_node)
+            is_revival = frozenset(c.canon for c in and_node.children) in pre_existing_sets
+            if not is_revival:
+                accepted += 1
 
             if not self.flags.subtree_memory:
                 self.memory.admit(
@@ -654,3 +972,5 @@ class RetroAgent:
                     reactant_smiles=reactants,
                     source_target=graph.root.canon,
                 )
+
+        return accepted

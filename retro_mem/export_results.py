@@ -52,6 +52,10 @@ def export_results(
             "memory_rejected_dedup": memory_metrics.get("rejected_dedup", 0),
             "memory_evicted": memory_metrics.get("evicted", 0),
             "memory_admitted": memory_metrics.get("admitted", 0),
+            # Optional ground-truth route comparison (e.g. retro_mem.paroutes
+            # .compare_routes() output) — None for callers that don't supply
+            # a reference route, so existing callers/schema are unaffected.
+            "ground_truth": r.get("ground_truth"),
         }
         json_records.append(record)
 
@@ -78,7 +82,7 @@ def export_results(
             "route_summary", "store_size", "hit_rate",
             "total_rejections", "exact_repeats", "top_rejection_reason",
             "memory_rejected_verify", "memory_rejected_dedup", "memory_evicted",
-            "memory_admitted",
+            "memory_admitted", "ground_truth_exact_match", "ground_truth_step_f1",
         ])
         for r in json_records:
             route_summary = " → ".join(
@@ -88,6 +92,7 @@ def export_results(
             top_reason = max(
                 r["rejection_counts"], key=r["rejection_counts"].get, default=""
             )
+            ground_truth = r.get("ground_truth") or {}
             writer.writerow([
                 r["name"],
                 r["target_smiles"],
@@ -104,6 +109,8 @@ def export_results(
                 r["memory_rejected_dedup"],
                 r["memory_evicted"],
                 r["memory_admitted"],
+                ground_truth.get("exact_match", ""),
+                ground_truth.get("step_f1", ""),
             ])
 
     print(f"\n[export] JSON: {json_path}")

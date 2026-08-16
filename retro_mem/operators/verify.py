@@ -16,6 +16,17 @@ Checks, in order of cheapness:
        Tier 3: bond-order-relaxed MCS (CompareAny) + ring-consistency +
                per-reactant self-coverage floor — admits pericyclic /
                bond-reorganizing steps (Diels-Alder and friends).
+       Tier 4: metal-insertion bridge (_metal_insertion_bridge) — admits
+               R-X + M -> R-[M]-X, where the halogen's bonding partner
+               changes from a carbon in one reactant to a bare-metal atom
+               supplied by a different reactant, a shape no per-reactant
+               MCS match can span.
+       Tier 5: cross-reactant bond bridge (_cross_reactant_bond_bridge) —
+               generalizes tier 4 to any new bond between two atoms
+               independently supplied by two different reactants (O-/N-
+               alkylation, alkyl/aryl halide couplings, ...), where each
+               reactant's own MCS match can tile up to its side of the new
+               bond but never the atom on the OTHER reactant's side.
      The ring-consistency check is directional: an atom that is ACYCLIC in
      the reactant may map to a ring atom in the product (ring formation is
      normal retro chemistry), but an atom that is IN A RING in the reactant
@@ -38,6 +49,7 @@ audited after a run.
 """
 from __future__ import annotations
 from typing import Optional
+import itertools
 import logging
 
 from rdkit import Chem
@@ -57,6 +69,10 @@ _TIER3_MIN_SELF_COVERAGE = 0.6   # reactant must be >=60% consumed by its MCS
 # Mirrors the "Metals & metal reagents" entries in reagents.py.
 _METAL_INSERTION_ELEMENTS = {"Li", "Na", "K", "Mg", "Ca", "Zn", "Fe", "Cu"}
 _HALOGENS = {"F", "Cl", "Br", "I"}
+_NUCLEOPHILE_ELEMENTS = {"N", "O", "S"}   # heteroatoms whose anionic/protic
+                                            # form is a plausible nucleophile
+                                            # in an addition-type new bond
+                                            # (see _cross_reactant_bond_bridge)
 
 
 # --------------------------------------------------------------------------- #
@@ -98,6 +114,133 @@ def _mcs_result(prod, reactant, bond_compare, ring_only):
     )
 
 
+_MAX_MATCHES_PER_REACTANT = 6    # cap candidate embeddings kept per reactant
+                                  # before the joint search below — bounds
+                                  # the combinatorial blowup on highly
+                                  # symmetric molecules (e.g. many equivalent
+                                  # aromatic-ring embeddings).
+_MAX_COVERAGE_COMBOS = 2000       # hard cap on assignments exhaustively
+                                  # tried before falling back to greedy.
+
+
+def _best_joint_coverage(
+    candidates: list[list[frozenset[int]]], prod_heavy: int
+) -> set[int]:
+    """Search assignments of (at most) one candidate match per reactant to
+    maximize the union of covered product atoms, short-circuiting once full
+    coverage is found.
+
+    A fixed processing order that lets each reactant greedily claim its own
+    best-novel match against whatever prior reactants already claimed is
+    order-dependent: when two reactants have overlapping candidate
+    embeddings (e.g. one reactant's MCS pattern can equally match either of
+    two locations in the product, but a second reactant's pattern only
+    matches one of those two), the reactant processed first can grab the
+    location the other one actually needed, permanently blocking full
+    coverage even though a correct joint assignment exists. That was
+    surfacing as false 'incomplete coverage' rejections of otherwise-valid
+    disconnections. Exhaustively searching combinations (bounded by the caps
+    above, with a greedy fallback beyond them — real disconnections rarely
+    have more than a handful of reactants with a handful of symmetric
+    embeddings each) finds that assignment instead of committing to
+    whichever one is encountered first.
+    """
+    trimmed = [c[:_MAX_MATCHES_PER_REACTANT] for c in candidates]
+    n_combos = 1
+    for c in trimmed:
+        n_combos *= max(len(c), 1)
+        if n_combos > _MAX_COVERAGE_COMBOS:
+            return _greedy_coverage(candidates)
+
+    options = [c if c else [frozenset()] for c in trimmed]
+    best: set[int] = set()
+    for combo in itertools.product(*options):
+        union: set[int] = set()
+        for atoms in combo:
+            union |= atoms
+        if len(union) > len(best):
+            best = union
+            if len(best) >= prod_heavy:
+                break
+    return best
+
+
+def _greedy_coverage(candidates: list[list[frozenset[int]]]) -> set[int]:
+    """Fixed-order greedy fallback for when the joint search space (see
+    _best_joint_coverage) is too large to exhaust cheaply — each reactant,
+    in the given order, claims whichever of its own candidate matches adds
+    the most atoms not already claimed by an earlier reactant. This is the
+    algorithm _disjoint_coverage used exclusively before the joint search
+    was added."""
+    claimed: set[int] = set()
+    for matches in candidates:
+        best_novel: set[int] = set()
+        for atoms in matches:
+            novel = atoms - claimed
+            if len(novel) > len(best_novel):
+                best_novel = novel
+        claimed |= best_novel
+    return claimed
+
+
+def _joint_coverage_with_attribution(
+    candidates: list[list[frozenset[int]]], prod_heavy: int
+) -> tuple[set[int], list[frozenset[int]]]:
+    """Same search as _best_joint_coverage, but ALSO returns which specific
+    atoms each candidate list (reactant) contributed to the winning
+    assignment — needed by _cross_reactant_bond_bridge to attribute a
+    claimed product atom back to the reactant responsible for it.
+
+    Kept as a separate function rather than changing _best_joint_coverage's
+    return shape: that function (and _greedy_coverage) are asserted on
+    directly by TestCoverageJointSearch as returning a bare set, and this
+    keeps that tested contract untouched. Produces numerically identical
+    unions to _best_joint_coverage/_greedy_coverage — same combinatorial
+    search, same tie-breaking (first-encountered wins) — so tier pass/fail
+    behavior is unaffected; this only adds bookkeeping."""
+    trimmed = [c[:_MAX_MATCHES_PER_REACTANT] for c in candidates]
+    n_combos = 1
+    for c in trimmed:
+        n_combos *= max(len(c), 1)
+        if n_combos > _MAX_COVERAGE_COMBOS:
+            return _greedy_coverage_with_attribution(candidates)
+
+    options = [c if c else [frozenset()] for c in trimmed]
+    best: set[int] = set()
+    best_combo: tuple[frozenset[int], ...] = tuple(frozenset() for _ in options)
+    for combo in itertools.product(*options):
+        union: set[int] = set()
+        for atoms in combo:
+            union |= atoms
+        if len(union) > len(best):
+            best = union
+            best_combo = combo
+            if len(best) >= prod_heavy:
+                break
+    return best, list(best_combo)
+
+
+def _greedy_coverage_with_attribution(
+    candidates: list[list[frozenset[int]]],
+) -> tuple[set[int], list[frozenset[int]]]:
+    """Attribution-tracking counterpart to _greedy_coverage — see
+    _joint_coverage_with_attribution's docstring for why this is a separate
+    function rather than a change to the tested _greedy_coverage."""
+    claimed: set[int] = set()
+    per_reactant: list[frozenset[int]] = []
+    for matches in candidates:
+        best_atoms: frozenset[int] = frozenset()
+        best_novel_size = 0
+        for atoms in matches:
+            novel = len(atoms - claimed)
+            if novel > best_novel_size:
+                best_novel_size = novel
+                best_atoms = atoms
+        claimed |= best_atoms
+        per_reactant.append(best_atoms)
+    return claimed, per_reactant
+
+
 def _disjoint_coverage(
     prod_mol,
     reactant_mols,
@@ -106,33 +249,49 @@ def _disjoint_coverage(
     ring_consistency: bool = False,
     min_self_coverage: float = 0.0,
 ):
-    """Returns (prod_heavy, covered, claimed). covered == -1 signals a spectator
-    reactant under the self-coverage floor (hard reject for that tier)."""
+    """Returns (prod_heavy, covered, claimed, ordered, per_reactant_claims).
+    covered == -1 signals a spectator reactant under the self-coverage floor
+    (hard reject for that tier) — claimed is still the best joint coverage
+    found among the OTHER reactants' candidates (used by the tier-4
+    metal-insertion bridge). ordered is reactant_mols sorted by descending
+    heavy-atom count (the order per_reactant_claims corresponds to);
+    per_reactant_claims[i] is the specific product-atom set ordered[i] was
+    credited with in the winning assignment — used by
+    _cross_reactant_bond_bridge (tier 5) to attribute a claimed atom back to
+    the reactant responsible for it."""
     prod_heavy = prod_mol.GetNumHeavyAtoms()
-    claimed: set[int] = set()
     ordered = sorted(reactant_mols, key=lambda m: -m.GetNumHeavyAtoms())
+
+    candidates: list[list[frozenset[int]]] = []
+    spectator = False
     for r in ordered:
         res = _mcs_result(prod_mol, r, bond_compare, ring_only)
         if not res.smartsString:
+            candidates.append([])
             continue
         if min_self_coverage:
             self_cov = res.numAtoms / max(r.GetNumHeavyAtoms(), 1)
             if self_cov < min_self_coverage:
-                return prod_heavy, -1, claimed
+                spectator = True
+                candidates.append([])
+                continue
         patt = Chem.MolFromSmarts(res.smartsString)
         if patt is None:
+            candidates.append([])
             continue
-        best_novel: set[int] = set()
+        matches: set[frozenset[int]] = set()
         for match in prod_mol.GetSubstructMatches(patt, uniquify=False):
             if ring_consistency and not _placement_ring_consistent(
                 prod_mol, r, patt, match
             ):
                 continue
-            novel = set(match) - claimed
-            if len(novel) > len(best_novel):
-                best_novel = novel
-        claimed |= best_novel
-    return prod_heavy, len(claimed), claimed
+            matches.add(frozenset(match))
+        candidates.append(list(matches))
+
+    claimed, per_reactant_claims = _joint_coverage_with_attribution(candidates, prod_heavy)
+    if spectator:
+        return prod_heavy, -1, claimed, ordered, per_reactant_claims
+    return prod_heavy, len(claimed), claimed, ordered, per_reactant_claims
 
 
 def _metal_insertion_bridge(prod_mol, reactant_mols, claimed: set[int]) -> set[int]:
@@ -183,11 +342,191 @@ def _metal_insertion_bridge(prod_mol, reactant_mols, claimed: set[int]) -> set[i
     return new_credit
 
 
+def _cross_reactant_bond_bridge(
+    prod_mol, ordered_reactants: list, per_reactant_claims: list[frozenset[int]]
+) -> set[int]:
+    """Credit product atoms that sit exactly at a NEWLY FORMED bond between
+    two atoms independently supplied by two DIFFERENT reactants — e.g. a
+    Williamson ether (one reactant's terminal O(-) + another reactant's
+    C-Cl -> new C-O bond), or an N-alkylation. Per-reactant MCS tiling
+    (tiers 1-3) matches each reactant as one contiguous substructure against
+    the product; the two endpoints of a newly formed bond belong to
+    different reactants, and neither reactant's own molecule has that bond
+    yet, so this exact position can fall outside EVERY reactant's own MCS
+    match even though both endpoint atoms trivially exist somewhere.
+
+    Verified directly against a real false rejection: the objectively
+    correct reactant pair for
+      COc1ccc(F)c(-c2ccc(COc3cccc(C(CC(=O)O)C4CC4)c3)nc2CC(C)(C)C)c1
+    (phenoxide + benzylic chloride) was rejected 34/36, with exactly the
+    bridging ether O and its neighboring CH2 left uncovered — despite
+    rdFMCS independently finding a 20/21-atom match for the phenoxide
+    reactant (missing only its own terminal O) and a 14/14-atom match for
+    the benzyl chloride reactant (missing only the leaving Cl). Both
+    endpoints exist in full in their respective reactants; summing two
+    SEPARATE contiguous MCS matches just can't reach either one. Generalizes
+    _metal_insertion_bridge (bare-metal + halogen only) to this much more
+    common shape.
+
+    Deliberately narrow, to avoid loosening the gate into false ADMITS on a
+    correctness-critical, shared component. An uncovered product atom U is
+    credited only when:
+      (a) U is adjacent, in the PRODUCT graph, to an atom already claimed by
+          some reactant — anchors U to a real match boundary rather than a
+          floating, unrelated atom (a floating uncovered atom means the
+          disconnection is genuinely missing a fragment, not that this
+          bridge shape applies);
+      (b) a DIFFERENT reactant (not the one whose claim includes that
+          anchor neighbor) supplies a same-element atom matching ONE of two
+          narrow, structurally distinctive shapes:
+            - ADDITION: a heteroatom nucleophile (N/O/S) with an open
+              valence slot (fewer heavy-atom bonds than U has in the
+              product) AND anionic or bearing an implicit H (a genuine
+              nucleophile signature — not just any low-degree heteroatom,
+              which would be common enough elsewhere to false-admit
+              unrelated missing fragments);
+            - SUBSTITUTION: an atom with the SAME degree as U, one of whose
+              bonds is to a halogen (an unambiguous leaving-group marker —
+              covers alkyl/aryl halide couplings, Williamson ether, and
+              N-alkylation, without needing to enumerate every possible
+              leaving group).
+    This only ever adds atoms not already in `claimed`, so it can never
+    un-claim or override anything tiers 1-3 established; each atom is
+    credited from at most one match (first qualifying reactant wins).
+
+    Known limitation: does not recognize leaving groups other than halogens
+    (e.g. boronic esters in Suzuki couplings, sulfonates, diazonium) — those
+    remain unfixed by this tier. Not a substitute for verifying against a
+    broad regression set before trusting it in place of a false rejection."""
+    claimed = set().union(*per_reactant_claims) if per_reactant_claims else set()
+    uncovered = set(range(prod_mol.GetNumAtoms())) - claimed
+    new_credit: set[int] = set()
+
+    for idx in sorted(uncovered):
+        atom = prod_mol.GetAtomWithIdx(idx)
+        anchor_reactant_idxs = {
+            i for i, claim in enumerate(per_reactant_claims)
+            if any(nbr.GetIdx() in claim for nbr in atom.GetNeighbors())
+        }
+        if not anchor_reactant_idxs:
+            continue
+
+        elem = atom.GetSymbol()
+        u_degree = atom.GetDegree()
+        credited = False
+        for i, r in enumerate(ordered_reactants):
+            if i in anchor_reactant_idxs:
+                continue
+            for r_atom in r.GetAtoms():
+                if r_atom.GetSymbol() != elem:
+                    continue
+                r_degree = r_atom.GetDegree()
+                if (
+                    elem in _NUCLEOPHILE_ELEMENTS
+                    and r_degree < u_degree
+                    and (r_atom.GetFormalCharge() < 0 or r_atom.GetTotalNumHs() > 0)
+                ):
+                    credited = True
+                    break
+                if r_degree == u_degree and any(
+                    nbr.GetSymbol() in _HALOGENS for nbr in r_atom.GetNeighbors()
+                ):
+                    credited = True
+                    break
+            if credited:
+                new_credit.add(idx)
+                break
+
+    return new_credit
+
+
+_MAX_DONOR_HEAVY_ATOMS = 5     # SOCl2=4, POCl3=5, Br2/I2=2, NaF=2 — the size
+                                # range of a genuine single-atom donor reagent.
+_MAX_BRIDGED_PER_DONOR = 2     # a 4-atom reagent must not be able to explain
+                                # away a whole missing fragment.
+# Elements a small reagent plausibly donates as an isolated atom. CARBON IS
+# DELIBERATELY EXCLUDED: skeleton carbons must come from a real fragment that
+# MCS-matches, and crediting stray uncovered carbons is exactly where this
+# bridge would start producing false ADMITS.
+_DONATABLE_ELEMENTS = {"F", "Cl", "Br", "I", "O", "N", "S", "P", "B"}
+
+
+def _small_donor_bridge(prod_mol, reactant_mols, claimed: set[int]) -> set[int]:
+    """Credit an uncovered product atom that a small reagent in the reactant
+    list plainly donates, but whose MCS match landed somewhere else.
+
+    rdFMCS maximizes MATCHED ATOM COUNT, so a small donor matches whichever
+    region of the product is largest rather than the region it reacts at.
+    When the product contains a decoy motif resembling the reagent, the
+    reagent's whole match is consumed there and the atom it actually donates
+    is left uncovered — a false rejection of correct chemistry.
+
+    Reproduced directly: SOCl2 (O=S(Cl)Cl) against a product containing a
+    sulfone matches `[#8]=[#16]` (2 atoms) instead of `[#17]` (1 atom), so
+    acid -> acid chloride FAILS on CS(=O)(=O)CC(=O)Cl and CCS(=O)(=O)CCC(=O)Cl
+    while passing on CC(=O)Cl, CCCC(=O)Cl and O=[N+]([O-])CC(=O)Cl. That
+    disconnection is the worked GOOD example in prompts.coverage_rule(), so
+    the policy was being punished for following its own instructions — and
+    then burning repeat budget re-proposing it. Generalizes beyond SOCl2 to
+    any donor with a decoy motif (POCl3 with phosphonates, Br2 with an
+    existing bromide, ...).
+
+    Kept narrow in the same spirit as _metal_insertion_bridge and
+    _cross_reactant_bond_bridge, since this gate is correctness-critical. An
+    uncovered atom U is credited only when ALL of:
+      (a) U's element is in _DONATABLE_ELEMENTS (never carbon);
+      (b) U is adjacent IN THE PRODUCT to an already-claimed atom — anchoring
+          it to a real match boundary, so a free-floating missing fragment
+          (which means the disconnection is genuinely wrong) is not credited;
+      (c) some reactant of at most _MAX_DONOR_HEAVY_ATOMS heavy atoms
+          actually contains an unspent atom of that element;
+      (d) that reactant has not already bridged _MAX_BRIDGED_PER_DONOR atoms.
+    Anchoring uses the ORIGINAL claimed set, never atoms credited by this
+    pass, so credits cannot chain outward from one another.
+    """
+    uncovered = set(range(prod_mol.GetNumAtoms())) - claimed
+    if not uncovered:
+        return set()
+
+    available: dict[int, dict[str, int]] = {}
+    budget: dict[int, int] = {}
+    for i, mol in enumerate(reactant_mols):
+        if mol.GetNumHeavyAtoms() > _MAX_DONOR_HEAVY_ATOMS:
+            continue
+        counts: dict[str, int] = {}
+        for atom in mol.GetAtoms():
+            symbol = atom.GetSymbol()
+            if symbol in _DONATABLE_ELEMENTS:
+                counts[symbol] = counts.get(symbol, 0) + 1
+        if counts:
+            available[i] = counts
+            budget[i] = _MAX_BRIDGED_PER_DONOR
+    if not available:
+        return set()
+
+    new_credit: set[int] = set()
+    for idx in sorted(uncovered):
+        atom = prod_mol.GetAtomWithIdx(idx)
+        symbol = atom.GetSymbol()
+        if symbol not in _DONATABLE_ELEMENTS:
+            continue
+        if not any(nbr.GetIdx() in claimed for nbr in atom.GetNeighbors()):
+            continue
+        for i, counts in available.items():
+            if budget[i] <= 0 or counts.get(symbol, 0) <= 0:
+                continue
+            counts[symbol] -= 1
+            budget[i] -= 1
+            new_credit.add(idx)
+            break
+    return new_credit
+
+
 def _tiered_coverage(prod_mol, reactant_mols):
-    """Run tiers 1 -> 2 -> 3 -> 4; return (passed, tier, covered, prod_heavy, claimed).
+    """Run tiers 1 -> 2 -> 3 -> 4 -> 5; return (passed, tier, covered, prod_heavy, claimed).
     On failure, covered/prod_heavy/claimed are the TIER-1 numbers so the
     rejection string matches the original gate's output byte-for-byte."""
-    prod_heavy, covered_t1, claimed_t1 = _disjoint_coverage(
+    prod_heavy, covered_t1, claimed_t1, _, _ = _disjoint_coverage(
         prod_mol, reactant_mols,
         bond_compare=rdFMCS.BondCompare.CompareOrder,
         ring_only=True,
@@ -195,7 +534,7 @@ def _tiered_coverage(prod_mol, reactant_mols):
     if covered_t1 >= prod_heavy:
         return True, 1, covered_t1, prod_heavy, claimed_t1
 
-    _, covered_t2, claimed_t2 = _disjoint_coverage(
+    _, covered_t2, claimed_t2, _, _ = _disjoint_coverage(
         prod_mol, reactant_mols,
         bond_compare=rdFMCS.BondCompare.CompareOrder,
         ring_only=False,
@@ -204,7 +543,7 @@ def _tiered_coverage(prod_mol, reactant_mols):
     if covered_t2 >= prod_heavy:
         return True, 2, covered_t2, prod_heavy, claimed_t2
 
-    _, covered_t3, claimed_t3 = _disjoint_coverage(
+    _, covered_t3, claimed_t3, ordered_t3, per_reactant_t3 = _disjoint_coverage(
         prod_mol, reactant_mols,
         bond_compare=rdFMCS.BondCompare.CompareAny,
         ring_only=False,
@@ -215,11 +554,25 @@ def _tiered_coverage(prod_mol, reactant_mols):
         return True, 3, covered_t3, prod_heavy, claimed_t3
 
     bridge = _metal_insertion_bridge(prod_mol, reactant_mols, claimed_t3)
+    claimed_t4 = claimed_t3 | bridge if bridge else claimed_t3
     if bridge:
-        claimed_t4 = claimed_t3 | bridge
         covered_t4 = len(claimed_t4)
         if covered_t4 >= prod_heavy:
             return True, 4, covered_t4, prod_heavy, claimed_t4
+
+    bridge2 = _cross_reactant_bond_bridge(prod_mol, ordered_t3, per_reactant_t3)
+    claimed_t5 = claimed_t4 | bridge2 if bridge2 else claimed_t4
+    if bridge2:
+        covered_t5 = len(claimed_t5)
+        if covered_t5 >= prod_heavy:
+            return True, 5, covered_t5, prod_heavy, claimed_t5
+
+    bridge3 = _small_donor_bridge(prod_mol, reactant_mols, claimed_t5)
+    if bridge3:
+        claimed_t6 = claimed_t5 | bridge3
+        covered_t6 = len(claimed_t6)
+        if covered_t6 >= prod_heavy:
+            return True, 6, covered_t6, prod_heavy, claimed_t6
 
     return False, 0, covered_t1, prod_heavy, claimed_t1
 

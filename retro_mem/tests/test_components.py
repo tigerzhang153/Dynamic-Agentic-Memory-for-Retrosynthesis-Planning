@@ -7,6 +7,7 @@ import os
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 
 import pytest
+from unittest.mock import patch
 from rdkit import Chem
 
 
@@ -166,3 +167,113 @@ class TestAvailabilityReward:
         assert and_node is not None
         g.backpropagate(and_node)
         assert and_node.reward == pytest.approx(0.0)
+
+
+# ---------------------------------------------------------------------------
+# Coverage joint search — false 'incomplete coverage' reject regression
+# ---------------------------------------------------------------------------
+
+class TestCoverageJointSearch:
+    """A fixed-order greedy coverage assignment can strand a reactant with a
+    restricted set of candidate matches when an earlier, more flexible
+    reactant grabs the one location the restricted reactant needed — even
+    though a full covering assignment exists. `_best_joint_coverage` searches
+    the combinations instead of committing to the first-encountered match."""
+
+    def test_greedy_strands_the_restricted_reactant(self):
+        from retro_mem.operators.verify import _greedy_coverage
+
+        # Reactant 0 can match either {0,1,2} or {3,4,5} (e.g. two symmetric
+        # aromatic-ring embeddings). Reactant 1 can only match {0,1,2}.
+        candidates = [
+            [frozenset({0, 1, 2}), frozenset({3, 4, 5})],
+            [frozenset({0, 1, 2})],
+        ]
+        # Ties keep the first-encountered match, so reactant 0 claims
+        # {0,1,2} first and leaves reactant 1 nothing novel to claim.
+        assert _greedy_coverage(candidates) == {0, 1, 2}
+
+    def test_joint_search_finds_the_full_assignment(self):
+        from retro_mem.operators.verify import _best_joint_coverage
+
+        candidates = [
+            [frozenset({0, 1, 2}), frozenset({3, 4, 5})],
+            [frozenset({0, 1, 2})],
+        ]
+        assert _best_joint_coverage(candidates, prod_heavy=6) == {0, 1, 2, 3, 4, 5}
+
+    def test_joint_search_falls_back_to_greedy_beyond_combo_cap(self):
+        """Above _MAX_COVERAGE_COMBOS the search must not hang or blow up —
+        it should degrade to the same greedy result rather than exhaust."""
+        from retro_mem.operators import verify as verify_mod
+
+        # 5 reactants x 8 candidate matches each = 8**5 = 32768 combos,
+        # comfortably over the 2000 cap.
+        candidates = [
+            [frozenset({i}) for i in range(8)]
+            for _ in range(5)
+        ]
+        result = verify_mod._best_joint_coverage(candidates, prod_heavy=100)
+        assert result == verify_mod._greedy_coverage(candidates)
+
+
+# ---------------------------------------------------------------------------
+# SMILES post-hoc corrector — wiring into _integrate_steps
+# ---------------------------------------------------------------------------
+
+class TestSmilesCorrectorWiring:
+    """RetroAgent._integrate_steps() should only invoke the LLM corrector
+    when use_smiles_corrector=True, and admitting the corrected step should
+    still go through the normal AOGraph/verify_step path — this only tests
+    that the wiring calls through and the corrected molecule ends up
+    admitted, not the corrector's own logic (covered in
+    test_smiles_corrector.py)."""
+
+    TARGET = "CCOC(=O)c1ccccc1"          # ethyl benzoate
+    REACTANTS = ["CCO", "OC(=O)c1ccccc1"]  # ethanol + benzoic acid
+    BROKEN_PRODUCT = "CCOC(=O)c1ccccc1)"   # extra trailing paren
+
+    def _make_agent(self, use_smiles_corrector):
+        from retro_mem.agent.loop_mistral import RetroAgent
+        from retro_mem.memory.tier2 import EpisodicStore
+        return RetroAgent(
+            building_blocks=set(self.REACTANTS),
+            memory=EpisodicStore(max_size=10),
+            use_smiles_corrector=use_smiles_corrector,
+        )
+
+    def _make_graph(self):
+        from retro_mem.tree.graph import AOGraph
+        return AOGraph(self.TARGET, set(self.REACTANTS))
+
+    def test_corrector_disabled_rejects_invalid_product(self):
+        agent = self._make_agent(use_smiles_corrector=False)
+        graph = self._make_graph()
+        step = {"product": self.BROKEN_PRODUCT, "reactants": self.REACTANTS}
+        with patch.object(agent, "_call_llm_for_correction") as mock_call:
+            agent._integrate_steps(graph, [step])
+        mock_call.assert_not_called()
+        assert not graph.is_solved()
+
+    def test_corrector_enabled_fixes_invalid_product(self):
+        agent = self._make_agent(use_smiles_corrector=True)
+        graph = self._make_graph()
+        step = {"product": self.BROKEN_PRODUCT, "reactants": self.REACTANTS}
+        with patch.object(
+            agent, "_call_llm_for_correction",
+            return_value=f'{{"smiles": "{self.TARGET}"}}',
+        ) as mock_call:
+            agent._integrate_steps(graph, [step])
+        mock_call.assert_called_once()
+        assert graph.is_solved()
+
+    def test_corrector_gives_up_gracefully_when_it_cant_fix_it(self):
+        agent = self._make_agent(use_smiles_corrector=True)
+        graph = self._make_graph()
+        step = {"product": self.BROKEN_PRODUCT, "reactants": self.REACTANTS}
+        with patch.object(
+            agent, "_call_llm_for_correction",
+            return_value='{"smiles": "still(broken"}',
+        ):
+            agent._integrate_steps(graph, [step])
+        assert not graph.is_solved()

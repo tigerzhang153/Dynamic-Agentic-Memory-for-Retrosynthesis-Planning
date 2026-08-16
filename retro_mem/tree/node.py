@@ -9,6 +9,15 @@ from rdkit import Chem
 
 
 def canonicalize(smiles: str) -> Optional[str]:
+    # RDKit treats internal whitespace as a "SMILES<space>Name" pair (the
+    # .smi file convention) and silently parses only the part before the
+    # space, discarding the rest with no error — e.g. a malformed LLM
+    # proposal like "CCCCC COc1ccc(...)" parses as pentane, not a failure.
+    # None of our SMILES strings should ever legitimately contain a name
+    # suffix, so treat any whitespace as invalid input outright rather than
+    # silently substituting a truncated phantom molecule.
+    if any(c.isspace() for c in smiles):
+        return None
     mol = Chem.MolFromSmiles(smiles)
     return Chem.MolToSmiles(mol) if mol else None
 

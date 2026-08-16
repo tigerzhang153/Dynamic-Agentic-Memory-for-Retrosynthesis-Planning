@@ -22,6 +22,7 @@ from pathlib import Path
 
 from rdkit import Chem
 
+from ..operators.organometallic import is_reagent_like
 from ..reagents import reagent_smiles_set, ionic_split_variant
 from ..tree.node import canonicalize
 from .zinc_stock import _ALWAYS_AVAILABLE_CANON
@@ -162,6 +163,13 @@ def in_stock_or_reagent(smiles: str) -> bool:
         return True
     variant = ionic_split_variant(smiles)
     if variant is not None and variant in reagent_smiles_set():
+        return True
+    # Structural reagent test, after the name-based lookups above so curated
+    # REAGENT_FORMULAS entries keep their exact canonical forms. Catches the
+    # organometallics and boron reagents the policy invents per-substrate,
+    # which no name table can enumerate — see operators/organometallic.py for
+    # the measured cost of expanding these as if they were search goals.
+    if canon is not None and is_reagent_like(canon):
         return True
     return in_stock(smiles)
 

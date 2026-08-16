@@ -45,7 +45,7 @@ def canon(smiles: str) -> str:
 @pytest.fixture(scope="module")
 def terminal_check():
     # The check used in the actual benchmark run.
-    return get_terminal_check(use_zinc_stock=True)
+    return get_terminal_check(use_stock=True)
 
 
 # ===========================================================================
@@ -164,8 +164,15 @@ def test_f_avail_all_stock_scores_one(terminal_check):
 
 def test_f_avail_no_stock_scores_low(terminal_check):
     """A disconnection whose reactants are NOT stock must score near 0."""
+    # Reactants are two of the verified-non-stock full targets from
+    # test_terminal_check_rejects_clear_nonstock above, not guessed-at
+    # fragments — a real 23M-compound commercial catalog turns out to
+    # actually carry plausible-looking small fragments like "CNC(C)CC"
+    # (this previously used exactly that and failed for that reason: the
+    # fixture data was wrong, not evaluate_and_node/f_avail).
     g, node = _make_and_node("CNC(C)CCOc1cncc(Cl)c1",
-                             ["CC(=O)CCOc1cncc(Cl)c1", "CNC(C)CC"],  # non-stock
+                             ["CC(C)Nc1nc2cc(Cl)c(Cl)cc2[nH]1",
+                              "C=CC1=CCON(c2ccccc2)C1"],  # non-stock
                              terminal_check)
     r = g.evaluate_and_node(node)
     assert r < 0.5, (
@@ -183,7 +190,8 @@ def test_reward_ordering(terminal_check):
     _, all_stock = _make_and_node("CN1CCCN(CCCCl)CC1",
                                   ["CN1CCCNCC1", "ClCCCCl"], terminal_check)
     g2, no_stock = _make_and_node("CNC(C)CCOc1cncc(Cl)c1",
-                                  ["CC(=O)CCOc1cncc(Cl)c1", "CNC(C)CC"],
+                                  ["CC(C)Nc1nc2cc(Cl)c(Cl)cc2[nH]1",
+                                   "C=CC1=CCON(c2ccccc2)C1"],  # see note above
                                   terminal_check)
     g1 = _make_and_node("CN1CCCN(CCCCl)CC1",
                         ["CN1CCCNCC1", "ClCCCCl"], terminal_check)[0]
@@ -197,7 +205,7 @@ def test_alpha_defaults_to_one():
     signal. Confirm the default is actually 1.0.
     """
     g = AOGraph("CN1CCCN(CCCCl)CC1", building_blocks=frozenset(),
-                terminal_check=get_terminal_check(use_zinc_stock=True))
+                terminal_check=get_terminal_check(use_stock=True))
     assert g.alpha == pytest.approx(1.0), (
         f"alpha is {g.alpha}, not 1.0 — the f_chem stub is leaking a constant "
         f"into every reward and diluting f_avail."

@@ -90,8 +90,27 @@ class ReactionRecord:
 
 
 class KnowledgeStore:
-    def __init__(self, persist_dir: Optional[str] = None):
-        if persist_dir:
+    def __init__(self, persist_dir: Optional[str] = None, url: Optional[str] = None,
+                 exclude_ref_routes: bool = False):
+        """persist_dir: embedded on-disk Qdrant (local mode — Qdrant itself warns
+        against this above ~20K points; see docker-compose.yml for a real-server
+        alternative and scripts/migrate_tier1_to_docker.py to move existing data).
+        url: connect to a real Qdrant server instead (e.g. "http://localhost:6333"
+        for the bundled docker-compose service). Takes precedence over persist_dir.
+        Neither given: in-memory, non-persistent (mainly for tests).
+
+        exclude_ref_routes: default for retrieve()'s parameter of the same name
+        — when True, records tagged as PaRoutes reference-route reactions are
+        held out of every retrieval. Defaults False so nothing changes for
+        non-PaRoutes use; PaRoutes runs should set it True (or pass
+        --exclude-ref-routes) and report the full-corpus number as a separate
+        upper bound. See retro_mem/operators/reaction_hash.py for why."""
+        self._url = url
+        self._exclude_ref_routes = exclude_ref_routes
+        if url:
+            self._persist_dir = None
+            self._client = QdrantClient(url=url)
+        elif persist_dir:
             self._persist_dir = Path(persist_dir)
             self._persist_dir.mkdir(parents=True, exist_ok=True)
             self._client = QdrantClient(path=str(self._persist_dir / "qdrant"))
@@ -169,16 +188,34 @@ class KnowledgeStore:
         source: Optional[str] = None,
         min_similarity: float = 0.3,
         rerank_pool: int = 20,
+        exclude_ref_routes: Optional[bool] = None,
     ) -> list[dict]:
+        """exclude_ref_routes: drop records tagged as belonging to a PaRoutes
+        reference route (see retro_mem/ingest/tag_ref_routes.py). None defers
+        to the store-level default set at construction, so an experiment can
+        pick the condition once instead of at every call site.
+
+        Records ingested before tagging carry no `in_ref_routes` field at all;
+        a must_not match on True correctly keeps them, so an untagged
+        collection behaves exactly as it did before this parameter existed.
+        """
         vec = _morgan_fp(query_smiles)
         if vec is None:
             return []
 
-        query_filter = None
+        if exclude_ref_routes is None:
+            exclude_ref_routes = self._exclude_ref_routes
+
+        must = []
+        must_not = []
         if source:
-            query_filter = Filter(must=[
-                FieldCondition(key="source", match=MatchValue(value=source))
-            ])
+            must.append(FieldCondition(key="source", match=MatchValue(value=source)))
+        if exclude_ref_routes:
+            must_not.append(
+                FieldCondition(key="in_ref_routes", match=MatchValue(value=True))
+            )
+        query_filter = Filter(must=must or None, must_not=must_not or None) \
+            if (must or must_not) else None
 
         # Coarse retrieval: fetch a larger pool from Qdrant
         results = self._client.query_points(
@@ -221,4 +258,5 @@ class KnowledgeStore:
         return {
             "total_records": info.points_count,
             "persist_dir": str(self._persist_dir) if self._persist_dir else None,
+            "url": self._url,
         }

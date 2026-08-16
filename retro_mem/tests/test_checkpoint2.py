@@ -67,7 +67,16 @@ class TestCurrentMolRejectionBlock:
 
     def test_escalation_warning_at_three_or_more_failures(self):
         flags = AblationFlags()
-        failures = {TARGET: [{"reactants": [R1], "reason": "fail"}] * 3}
+        # Must be three DISTINCT reactant sets -- current_mol_rejection_block
+        # dedups by reactant set before counting, so three copies of the same
+        # set (e.g. via `[{...}] * 3`, which also aliases one dict three
+        # times) collapse to a single distinct disconnection and never trip
+        # the >=3-distinct escalation line this test is meant to check.
+        failures = {TARGET: [
+            {"reactants": [R1], "reason": "fail A"},
+            {"reactants": [R2], "reason": "fail B"},
+            {"reactants": [_c("O=C(F)c1ccccc1")], "reason": "fail C"},
+        ]}
         result = current_mol_rejection_block(TARGET, failures, flags)
         assert "fundamentally different" in result.lower()
 
@@ -131,7 +140,12 @@ class TestBuildUserPromptWithMolCanon:
 # ── RetroAgent._compute_temperature ───────────────────────────────────
 
 class TestComputeTemperature:
-    """Temperature escalates with n_failures for the current molecule."""
+    """Temperature escalates with prior _expand() CALLS for the current
+    molecule — not failure/repeat count. Gating on calls keeps the number of
+    escalation checkpoints independent of n_samples (see _exhausted's
+    docstring): with n_samples>1 a single call can yield several failures at
+    once, so scaling off failure count would reach the 0.7 ceiling in far
+    fewer calls than n_samples=1 does."""
 
     def _make_agent(self):
         from retro_mem.agent.loop_mistral import RetroAgent
@@ -142,20 +156,20 @@ class TestComputeTemperature:
         agent = self._make_agent()
         assert agent._compute_temperature(TARGET) == pytest.approx(0.3)
 
-    def test_temperature_increases_with_failures(self):
+    def test_temperature_increases_with_calls(self):
         agent = self._make_agent()
-        agent._failures[TARGET] = [{"reactants": [R1], "reason": "f"}] * 2
+        agent._expand_calls[TARGET] = 2
         assert agent._compute_temperature(TARGET) == pytest.approx(0.5)
 
     def test_temperature_capped_at_0_7(self):
         agent = self._make_agent()
-        agent._failures[TARGET] = [{"reactants": [R1], "reason": "f"}] * 10
+        agent._expand_calls[TARGET] = 10
         assert agent._compute_temperature(TARGET) == pytest.approx(0.7)
 
     def test_temperature_zero_failures_different_mol(self):
         agent = self._make_agent()
-        agent._failures[INTER] = [{"reactants": [R1], "reason": "f"}] * 5
-        # TARGET has no failures — base temp
+        agent._expand_calls[INTER] = 5
+        # TARGET has no prior calls — base temp
         assert agent._compute_temperature(TARGET) == pytest.approx(0.3)
 
 
@@ -201,7 +215,7 @@ class TestExactRepeatDrop:
         steps = [{"product": TARGET, "reactants": [novel_r, R2]}]
 
         with patch("retro_mem.agent.loop_mistral.verify_step",
-                   return_value=(False, "test gate")) as mock_verify:
+                   return_value=(False, "test gate", [])) as mock_verify:
             agent._integrate_steps(graph, steps)
             mock_verify.assert_called_once()
 
@@ -211,7 +225,7 @@ class TestExactRepeatDrop:
         graph = AOGraph(TARGET, {R1, R2})
         steps = [{"product": TARGET, "reactants": [R1, R2]}]
         with patch("retro_mem.agent.loop_mistral.verify_step",
-                   return_value=(True, "ok")) as mock_verify:
+                   return_value=(True, "ok", [R1, R2])) as mock_verify:
             agent._integrate_steps(graph, steps)
             mock_verify.assert_called_once()
 
@@ -286,23 +300,35 @@ class TestFailuresPerTarget:
 
     def test_failures_cleared_at_start_of_new_solve(self):
         """solve() clears failures from prior targets regardless of outcome."""
+        from retro_mem.agent.loop_mistral import RetroAgent
+
         agent = self._make_agent()
         # Pre-pollute from a fictional previous run
         agent._failures["CC(=O)Cl"] = [{"reactants": ["CC", "Cl"], "reason": "prior"}]
 
         # Root is never immediately declared solved (requires at least one step),
-        # so the solve will run and exhaust iterations — failures cleared either way.
-        agent.solve(R2)
+        # so solve() always calls _expand() at least once. This test is about
+        # the RESET at the top of solve(), not search behavior, so _expand is
+        # mocked to a no-op rather than letting it run a real search — without
+        # this, _make_agent()'s API-key patch targets the wrong env var
+        # (MISTRAL_API_KEY, not the MISTRAL_API_KEY3 the client actually reads),
+        # so it silently makes real network calls and the outcome (and thus
+        # whether _failures ends up empty) depends on live model behavior.
+        with patch.object(RetroAgent, "_expand", lambda self, graph, smiles: None):
+            agent.solve(R2)
         assert agent._failures == {}
 
     def test_failures_accumulated_during_solve_are_cleared_on_next_solve(self):
+        from retro_mem.agent.loop_mistral import RetroAgent
+
         agent = self._make_agent()
         # Manually simulate accumulated failures from a previous solve
         agent._failures[TARGET] = [{"reactants": [R1, "CC"], "reason": "fake"}]
 
-        # Start a new solve — failures must be wiped before the new search
-        # Use a building-block target so no LLM needed
-        agent.solve(R2)
+        # Start a new solve — failures must be wiped before the new search.
+        # _expand mocked to a no-op — see the sibling test above for why.
+        with patch.object(RetroAgent, "_expand", lambda self, graph, smiles: None):
+            agent.solve(R2)
         assert agent._failures == {}
 
 

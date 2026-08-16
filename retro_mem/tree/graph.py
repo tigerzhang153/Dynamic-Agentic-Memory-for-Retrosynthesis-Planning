@@ -18,10 +18,22 @@ class AOGraph:
     def __init__(self, target_smiles: str, building_blocks: set[str],
                  reagents: set[str] | None = None,
                  terminal_check: Optional[Callable[[str], bool]] = None,
-                 alpha: float = 1.0):
+                 alpha: float = 1.0,
+                 chem_scorer: Optional[Callable[[str], float]] = None):
         """terminal_check, when given, overrides building_blocks/reagents as the
         stock-membership predicate (e.g. ZINC InChIKey lookup via
-        retro_mem.stock.in_stock_or_reagent) — see retro_mem.stock.get_terminal_check."""
+        retro_mem.stock.in_stock_or_reagent) — see retro_mem.stock.get_terminal_check.
+
+        chem_scorer: molecule -> [0,1] "how close to a goal molecule is this",
+        supplying evaluate_and_node's f_chem term (see
+        retro_mem.operators.similarity.StockSimilarityScorer). None keeps the
+        previous constant-0.5 stub.
+
+        alpha weights f_avail against f_chem. It defaults to 1.0, which zeroes
+        f_chem entirely — that default predates chem_scorer and is kept so
+        existing callers are unaffected, but any caller passing a chem_scorer
+        almost certainly wants alpha < 1.0 too, or the scorer it just built
+        will be multiplied by zero."""
         self.building_blocks: set[str] = {
             canonicalize(s) for s in building_blocks if canonicalize(s)
         }
@@ -34,6 +46,7 @@ class AOGraph:
         self.terminals: set[str] = self.building_blocks | self.reagents
         self._terminal_check = terminal_check
         self.alpha = alpha
+        self._chem_scorer = chem_scorer
         root = ORNode(target_smiles)
         self.root = root
         self._or_nodes: dict[str, ORNode] = {root.canon: root}
@@ -79,6 +92,62 @@ class AOGraph:
                 if node in and_node.children and and_node.parent.canon not in visited:
                     stack.append(and_node.parent)
         return ancestors
+
+    def ancestor_path(self, canon: str) -> list[str]:
+        """Ordered chain root -> ... -> canon, as canonical SMILES.
+
+        _ancestors() answers "is X above Y" for cycle detection and returns an
+        unordered set, which is the wrong shape for showing the policy where it
+        is: a set of five SMILES with no ordering tells it nothing about which
+        molecule it came from. This walks DOWN from the root instead, so the
+        result reads as the partial route.
+
+        The graph is a DAG, not a tree — a shared intermediate can be reached
+        several ways — so "the" path isn't unique. BFS gives the shortest one,
+        which is the one worth showing: it is the fewest steps between the
+        target and the molecule at hand.
+
+        Returns [] when canon isn't in the graph, and [canon] for the root.
+        """
+        if canon not in self._or_nodes:
+            return []
+        if canon == self.root.canon:
+            return [canon]
+
+        predecessor: dict[str, str] = {}
+        queue = [self.root]
+        seen = {self.root.canon}
+        while queue:
+            node = queue.pop(0)
+            for and_node in node.children:
+                for child in and_node.children:
+                    if child.canon in seen:
+                        continue
+                    seen.add(child.canon)
+                    predecessor[child.canon] = node.canon
+                    if child.canon == canon:
+                        path = [canon]
+                        while path[-1] in predecessor:
+                            path.append(predecessor[path[-1]])
+                        return list(reversed(path))
+                    queue.append(child)
+        return [canon]  # in the registry but not reachable from the root
+
+    def available_molecules(self, exclude: Optional[set[str]] = None) -> list[str]:
+        """Live molecules the search has already secured — purchasable, or
+        solved by a disconnection that bottoms out in stock.
+
+        Shown to the policy so it can REUSE them. A fragment already sitting in
+        the graph as a solved node costs nothing to route to again, while an
+        equally reasonable-looking alternative fragment starts a fresh subtree;
+        the policy currently cannot tell the two apart because nothing in the
+        prompt distinguishes them.
+        """
+        skip = exclude or set()
+        return sorted(
+            n.canon for n in self._or_nodes.values()
+            if n.solved and not n.dead and n.canon not in skip
+        )
 
     def add_and_node(self, parent: ORNode, reaction_smiles: str,
                      reactant_smiles: list[str]) -> Optional[ANDNode]:
@@ -149,8 +218,20 @@ class AOGraph:
         """Composite reward: R(a) = α·f_avail(a) + (1−α)·f_chem(a).
 
         f_avail: fraction of reactant OR-nodes already in stock (terminal).
-        f_chem:  synthetic-complexity score.
-                 TODO: replace stub with SCScore when available.
+        f_chem:  mean chemical proximity of this disconnection's reactants to
+                 the nearest goal molecule, via self._chem_scorer.
+
+        f_avail alone is a step function — zero for every disconnection until
+        one lands directly on stock — so on its own it gives UCB nothing to
+        rank the middle of a search with. f_chem is what makes "this branch is
+        getting warmer" expressible; see retro_mem.operators.similarity.
+
+        Averaged over reactants rather than taking the best or worst: max
+        would let one conveniently-buyable fragment mask a partner that is
+        still far from anything (exactly the split a bad disconnection
+        produces), while min collapses to the hardest fragment and stops
+        distinguishing between branches whose other reactants differ. The mean
+        keeps both sides of a disconnection in the score.
         """
         if not node.children:
             return 0.0
@@ -159,9 +240,13 @@ class AOGraph:
         n_avail = sum(1 for c in node.children if self.is_terminal(c.canon))
         f_avail = n_avail / len(node.children)
 
-        # f_chem stub — constant 0.5 until SCScore is integrated.
-        # With alpha=1.0 (default) this term has no effect.
-        f_chem = 0.5
+        if self._chem_scorer is None:
+            # Preserved stub for callers that pass no scorer. Inert at the
+            # default alpha=1.0.
+            f_chem = 0.5
+        else:
+            scores = [self._chem_scorer(c.canon) for c in node.children]
+            f_chem = sum(scores) / len(scores)
 
         return self.alpha * f_avail + (1.0 - self.alpha) * f_chem
 

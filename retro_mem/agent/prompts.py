@@ -21,6 +21,21 @@ class AblationFlags:
     no_rejection_history: bool = False
     no_coverage_rule: bool = False          # ablate the atom-conservation worked-example
     no_smiles_rules: bool = False           # ablate the SMILES-validity worked-example
+    no_bond_disconnection: bool = False     # ablate the bond-indexed disconnection path
+                                             # (operators/disconnect.py), forcing every
+                                             # proposal back through free-form reactant
+                                             # SMILES — the condition that produced the
+                                             # 73%-of-rejections transcription failures
+    no_route_context: bool = False          # ablate the ancestor chain + already-available
+                                             # set (see route_context) — the condition in
+                                             # which the policy cannot see where in the
+                                             # route it is, and so cannot anticipate a
+                                             # cycle rejection or reuse a solved fragment
+    no_retraction: bool = False             # ablate the "unsynthesizable" escape hatch
+                                             # (see output_format), forcing the policy to
+                                             # invent a disconnection for every molecule
+                                             # it is handed, including artifacts of an
+                                             # earlier bad disconnection
     name_vs_smiles: str = "smiles"  # "smiles" | "name"
     subtree_memory: bool = False    # tier-2 writes/retrieves solved subtrees
                                      # (EpisodicStore.admit_subtree) instead of
@@ -63,14 +78,28 @@ def output_format(flags: AblationFlags) -> str:
     else:
         reactant_field = '"reactants": ["<SMILES>", "<SMILES>"]'
 
+    disconnection_field = (
+        ""
+        if flags.no_bond_disconnection
+        else '      "disconnection": {"break_bonds": [[<n>, <n>]], "caps": {"<n>": "<SMILES>"}},\n'
+             "                       // PREFERRED — see NAME THE BOND below\n"
+    )
+    retraction_field = (
+        ""
+        if flags.no_retraction
+        else '  "unsynthesizable": false,'
+             '            // set true ONLY to retract — see RETRACTING below\n'
+    )
     return (
         "Respond ONLY with a JSON object (no markdown fences, no text outside JSON).\n"
         "{\n"
         '  "rationale": "<brief chemical reasoning, under 20 words>",\n'
         '  "disconnected_bond": "<which bond/site you are breaking, e.g. \'amide C-N\', \'aryl ether C-O\'>",\n'
+        f'{retraction_field}'
         "  \"steps\": [\n"
         "    {\n"
         '      "product": "<SMILES of molecule being disconnected>",\n'
+        f'{disconnection_field}'
         f'      {reactant_field},\n'
         '      "reagents": ["<formula or SMILES of reagent/catalyst/solvent>"]  // optional\n'
         "    }\n"
@@ -87,6 +116,99 @@ def output_format(flags: AblationFlags) -> str:
         "  * Test before answering: for each product heavy atom, which listed REACTANT\n"
         "    does it come from? If any atom has no source, move its donor species into\n"
         "    reactants (or fix the disconnection)."
+        + retraction_rule(flags)
+    )
+
+
+def retraction_rule(flags: AblationFlags) -> str:
+    """The "this molecule should not exist" escape hatch.
+
+    Every molecule the search hands the policy is assumed to be a real
+    synthetic intermediate, and the policy has no way to say otherwise: the
+    only shapes a response can take are a disconnection or a parse failure. So
+    when an upstream disconnection emits an artifact — an N-F bond, a geminal
+    diol, an O-Br, a fragment left over from a cap placed on the wrong atom —
+    the policy dutifully invents chemistry for it, and the search follows.
+    Observed on paroutes n1_0 and n1_1: single artifact molecules (FNF, BrOBr,
+    OCO) absorbed 15 and 13 iterations respectively, roughly a third of each
+    target's entire budget, before their branches were retired on repeat
+    counts rather than on anything anyone learned.
+
+    An empty "steps" list does NOT already serve this purpose — the search
+    treats it as a non-event and simply re-prompts (the model emitted exactly
+    that on FF twice, and nothing happened). Retraction has to be an explicit,
+    positively-stated signal to be actionable, and the graph already has the
+    machinery to act on it (AOGraph.kill_or_node retires the node and lets the
+    parent pick a different disconnection).
+    """
+    if flags.no_retraction:
+        return ""
+    return (
+        "\n\nRETRACTING A MOLECULE THAT SHOULD NOT EXIST:\n"
+        "Occasionally the molecule you are asked to expand is not a real compound at\n"
+        "all — it is the wreckage of an earlier bad disconnection. Signs: a bond no\n"
+        "stable molecule has (N-F, O-Br, O-O outside a peroxide, N-N outside a\n"
+        "hydrazine/azo), a geminal diol or other hydrate written as a discrete\n"
+        "species, an element in an impossible valence, or a fragment that is plainly\n"
+        "a piece of a molecule rather than a molecule.\n"
+        "Do NOT invent a synthesis for such a species. Respond instead with:\n"
+        '  {"unsynthesizable": true, "rationale": "<what is wrong with it>"}\n'
+        "and no \"steps\". The search will retract the step that produced it and try a\n"
+        "different disconnection further up the route.\n"
+        "Use this ONLY when the molecule itself is impossible. A molecule that is\n"
+        "merely large, strained, expensive, or hard to make is a normal target —\n"
+        "disconnect it."
+    )
+
+
+def disconnection_format(flags: AblationFlags) -> str:
+    """The bond-indexed proposal path — see operators/disconnect.py.
+
+    Presented as the PREFERRED option rather than the only one: a pure
+    functional-group interconversion (nitro -> amine) and a retro
+    ring-formation break no skeletal bond, so free-form reactants must stay
+    available. But for the disconnection types that dominate real routes
+    (amide, ester, ether, SNAr, cross-coupling) naming the bond removes the
+    need to retype the scaffold at all, which is where 73% of rejections
+    were coming from."""
+    if flags.no_bond_disconnection:
+        return ""
+    return (
+        "PREFERRED OUTPUT — NAME THE BOND, DON'T RETYPE THE MOLECULE:\n"
+        "\n"
+        "The molecule to expand is also given to you with every atom numbered\n"
+        "(as [C:7], [n:12], ... in ATOM-NUMBERED FORM). Whenever your disconnection\n"
+        "breaks one or more actual bonds, say WHICH bonds instead of writing out\n"
+        "reactant SMILES:\n"
+        "  \"disconnection\": {\n"
+        "    \"break_bonds\": [[11, 12]],        // pairs of atom numbers\n"
+        "    \"caps\": {\"12\": \"Cl\"}             // what to attach to an exposed end\n"
+        "  }\n"
+        "A cap is a small fragment whose FIRST atom attaches at the break:\n"
+        '  "Cl" chloride,  "Br" bromide,  "O" hydroxyl,  "N" amine,\n'
+        '  "OC" methoxy,  "B(O)O" boronic acid,  "[Mg]Br" Grignard.\n'
+        "Leave an end uncapped to let it pick up hydrogen — that is what a plain\n"
+        "C-C or C-N split into two neutral fragments wants.\n"
+        "\n"
+        "  Worked example — amide disconnection of O=C(Nc1ccccc1)C1CCNCC1,\n"
+        "  numbered [O:1]=[C:2]([NH:3][c:4]1...)[CH:10]1CCNCC1 :\n"
+        '    "disconnection": {"break_bonds": [[2, 3]], "caps": {"2": "Cl"}}\n'
+        "  gives exactly O=C(Cl)C1CCNCC1 and Nc1ccccc1 — the acid chloride and the\n"
+        "  aniline — with the piperidine and benzene rings copied by the tooling,\n"
+        "  not retyped by you.\n"
+        "\n"
+        "WHY THIS MATTERS: copying a fused polycyclic scaffold by hand is where\n"
+        "proposals fail. A dropped ring-closure digit or a shifted aromatic bond\n"
+        "produces either an unparseable string or, worse, a different molecule that\n"
+        "parses fine and is silently wrong. Naming the bond makes both impossible.\n"
+        "\n"
+        "USE \"reactants\" INSTEAD only when no skeletal bond is broken:\n"
+        "  * functional-group interconversion (nitro -> amine, ester -> aldehyde,\n"
+        "    alcohol -> ketone) — the skeleton is unchanged;\n"
+        "  * a step that FORMS a ring in the forward direction, so the retro step\n"
+        "    opens it into a precursor you cannot express as caps;\n"
+        "  * any case where the precursor genuinely isn't the product minus a bond.\n"
+        "You may give both fields; the bond-indexed one is used when present."
     )
 
 
@@ -112,6 +234,16 @@ def coverage_rule(flags: AblationFlags) -> str:
         "  together account for every product heavy atom. If any product atom has no\n"
         "  source among the reactants, either the disconnection is wrong or an\n"
         "  atom-donating species is missing from the reactants list — fix it.\n"
+        "\n"
+        "STEP 3 — For the portion of the target NOT involved in the disconnected bond\n"
+        "  (a fused ring system, an unrelated distal substituent), COPY that substring\n"
+        "  of the target's SMILES verbatim into the reactant, character for character,\n"
+        "  rather than re-deriving it from memory. On a large or multiply-fused ring\n"
+        "  system this is the single biggest source of errors: re-typing a complex\n"
+        "  heterocycle from scratch tends to drop a ring atom, add a substituent that\n"
+        "  wasn't there, or swap one halogen for another, none of which you'll notice by\n"
+        "  eye. Only the atoms actually adjacent to the broken bond should differ from\n"
+        "  the target's own SMILES.\n"
         "\n"
         "DO NOT peel atoms one at a time. Removing a single substituent (a lone F, Cl,\n"
         "OH, or CH3) from an otherwise-stable ring is NOT a productive disconnection even\n"
@@ -148,20 +280,34 @@ def coverage_rule(flags: AblationFlags) -> str:
 
 
 def smiles_validity_rules(flags: AblationFlags) -> str:
-    """SMILES-syntax worked examples. Targets three recurring parse-failure
-    classes seen across runs — wrongly aromatizing a non-aromatic ring,
-    mismatched ring-closure digits, and gluing multiple species into one
-    reactant-list entry — that temperature escalation alone doesn't reliably
-    fix, because they're wrong beliefs about syntax, not under-explored
-    disconnection choices. Static — lives in the cacheable system prefix.
+    """SMILES-syntax worked examples. Targets recurring parse-failure classes
+    seen across runs — wrongly aromatizing a non-aromatic ring, mismatched
+    ring-closure digits, gluing multiple species into one reactant-list
+    entry, and (rule 6) placing a ring-closure digit on the wrong atom,
+    which produces a DIFFERENT, still-valid molecule rather than a parse
+    error — that temperature escalation alone doesn't reliably fix, because
+    they're wrong beliefs about syntax, not under-explored disconnection
+    choices. Static — lives in the cacheable system prefix.
+
+    Rule 6 added after a run observed the model editing a target's
+    'NC1CCCc2...cncc21' substituent into a reactant by moving the ring digit
+    onto the N itself ('N1CCCc2...cncc21') — turning an exocyclic amine into
+    a ring atom. RDKit parses both strings fine, so this survives
+    invalid-SMILES checks entirely; it only surfaces later as an
+    "incomplete coverage" rejection, and the model re-submitted the
+    identical string twice more even after that rejection named the exact
+    missing atoms — a generic "add the missing fragment" framing doesn't
+    fix a misplaced ring digit, so this needs its own explicit rule.
 
     Examples are off-benchmark (gamma-butyrolactone, a sodium-phenoxide/
-    methanol mixture), matching coverage_rule()'s no-test-leakage discipline.
+    methanol mixture, a saturated-ring amine), matching coverage_rule()'s
+    no-test-leakage discipline.
     """
     if flags.no_smiles_rules:
         return ""
     return (
-        "SMILES VALIDITY — five mistakes that make a proposal unparseable:\n"
+        "SMILES VALIDITY — six mistakes that make a proposal unparseable, or\n"
+        "worse, silently valid but WRONG (a different molecule than intended):\n"
         "\n"
         "1. Don't aromatize a ring that isn't aromatic. A ring is aromatic only if\n"
         "  every atom in it is sp2 and part of one continuous conjugated pi system\n"
@@ -199,7 +345,40 @@ def smiles_validity_rules(flags: AblationFlags) -> str:
         "5. A formal charge (+ or -) can ONLY appear on an atom written inside\n"
         "  brackets — never glue a bare + or - onto an unbracketed atom symbol.\n"
         "  BAD:  CC(C)P+(C)C=O      (charge on a bare, unbracketed P)\n"
-        "  GOOD: CC(C)[P+](C)C=O    (same atom, charge written inside brackets)"
+        "  GOOD: CC(C)[P+](C)C=O    (same atom, charge written inside brackets)\n"
+        "\n"
+        "6. A ring-closure digit belongs on the RING atom, not on a substituent\n"
+        "  hanging off the ring. Putting the digit one atom too early/late doesn't\n"
+        "  break parsing — it silently makes that substituent part of the ring\n"
+        "  instead, which is a DIFFERENT molecule. When copying a fused-ring\n"
+        "  fragment from the target into a reactant, keep every ring-closure digit\n"
+        "  on the exact same atom it was on in the target — do not shift it onto an\n"
+        "  adjacent exocyclic atom (an NH, O, or substituent carbon attached to the\n"
+        "  ring, but not part of it).\n"
+        "  BAD:  N1CCCc2ccccc21     (digit '1' on the exocyclic N — N is now IN the\n"
+        "                            ring, fusing it into the ring system)\n"
+        "  GOOD: NC1CCCc2ccccc21    (digit '1' on the adjacent ring carbon — N is an\n"
+        "                            exocyclic amine substituent, as intended)\n"
+        "\n"
+        "7. A diazonium salt (Ar-N2+, formed by diazotizing an aromatic amine) needs\n"
+        "  the formal + charge on the RING-ATTACHED nitrogen, written inside brackets.\n"
+        "  Writing it as a neutral N#N glued straight onto the ring gives that ring-\n"
+        "  attached nitrogen 4 bonds (triple + single), which exceeds neutral\n"
+        "  nitrogen's valence and fails to parse.\n"
+        "  BAD:  N#Nc1ccccc1        (neutral terminal N glued onto the ring — invalid\n"
+        "                            valence on the ring-attached N)\n"
+        "  GOOD: c1ccccc1[N+]#N     (aryldiazonium: + charge on the ring-attached N,\n"
+        "                            terminal N stays neutral)\n"
+        "\n"
+        "8. If a reactant is a named electrophile or specialty reagent whose exact\n"
+        "  SMILES you're not confident of (Selectfluor, NIS, a proprietary\n"
+        "  fluorinating/oxidizing agent, ...), write its plain common or trade name\n"
+        "  as the string instead of guessing a SMILES for it. Names are looked up\n"
+        "  automatically; a wrong guess just fails outright, but a real name still\n"
+        "  resolves. Never invent a bracket atom out of a trade name — a name is not\n"
+        "  an element symbol.\n"
+        "  BAD:  \"reactants\": [\"F[SelectF]\"]     ('SelectF' is not a valid element)\n"
+        "  GOOD: \"reactants\": [\"Selectfluor\"]    (resolved automatically by name)"
     )
 
 
@@ -265,6 +444,97 @@ def _render_memory_hit(hit: dict) -> str:
     if "steps" in hit:
         return _render_subtree_hit(hit, tag)
     return _render_reaction_hit(hit, tag)
+
+
+_MAX_AVAILABLE_SHOWN = 12   # keep the reuse list scannable. Once a branch
+                            # bottoms out, the solved set fills with small
+                            # stock reagents (water, Br2, MsCl); showing all of
+                            # them would bury the large fragments that are
+                            # actually worth routing back to, which is the only
+                            # reason this block exists.
+
+
+def _heavy_atoms(smi: str) -> int:
+    """Heavy-atom count, 0 when unparseable — ordering only, never gating."""
+    try:
+        from rdkit import Chem
+        m = Chem.MolFromSmiles(smi)
+        return m.GetNumHeavyAtoms() if m is not None else 0
+    except Exception:
+        return 0
+
+
+def route_context(ancestor_path: list[str] | None, available: list[str] | None,
+                  flags: AblationFlags) -> str:
+    """Where this molecule sits in the route, and what the search already holds.
+
+    Two facts the policy was being penalized for not knowing, neither of which
+    was anywhere in its prompt:
+
+    * ANCESTORS. add_and_node raises GraphCycleError when a proposed reactant
+      already sits above the product, but nothing showed that relationship, so
+      the policy learned each cycle only from the rejection block afterwards —
+      one wasted call at a time. A molecule whose most obvious disconnection IS
+      its own parent burns its entire budget this way: observed on paroutes
+      n1_1, where a methyl ester grafted from its own acid answered "hydrolyse
+      it" three times running (one cycle rejection, two exact repeats) and was
+      retired without ever trying the ether bond the reference route needs.
+    * AVAILABLE. A reactant that is already a solved node is free; an equally
+      plausible alternative starts a fresh subtree. Undifferentiated, the
+      policy chooses on chemical taste alone, and in the same run it opened new
+      subtrees while holding both halves of the step it actually needed.
+
+    Deliberately the ancestor CHAIN and the solved SET, not the whole graph.
+    Dumping every node costs ~2,000 tokens against ~70 for these two, buries
+    the rejection block the assembler places high on purpose, and repeats the
+    mistake _MAX_UNSOLVED_MEMORY_HITS exists to prevent — a wall of search
+    history anchors the policy instead of informing it.
+    """
+    if flags.no_route_context:
+        return ""
+
+    lines: list[str] = []
+
+    if ancestor_path and len(ancestor_path) > 1:
+        lines.append("[ROUTE SO FAR — the target, down to the molecule you are expanding]")
+        for depth, smi in enumerate(ancestor_path):
+            indent = "  " * (depth + 1)
+            if depth == len(ancestor_path) - 1:
+                lines.append(f"{indent}{smi}   <-- EXPAND THIS ONE")
+            else:
+                lines.append(f"{indent}{smi}")
+        lines.append(
+            "Every molecule above the marked one is an ANCESTOR. Naming any of them as"
+        )
+        lines.append(
+            "a reactant would make the product depend on itself and will be rejected as"
+        )
+        lines.append(
+            "a cycle, whatever reagent you pair it with. In particular: do not simply"
+        )
+        lines.append(
+            "undo the step that produced this molecule."
+        )
+
+    if available:
+        ordered = sorted(available, key=_heavy_atoms, reverse=True)
+        shown = ordered[:_MAX_AVAILABLE_SHOWN]
+        if lines:
+            lines.append("")
+        lines.append("[ALREADY AVAILABLE — purchasable, or already solved by this search]")
+        for smi in shown:
+            lines.append(f"  {smi}")
+        remaining = len(ordered) - len(shown)
+        if remaining > 0:
+            lines.append(f"  ... and {remaining} more")
+        lines.append(
+            "These are already routed to purchasable material. A disconnection that"
+        )
+        lines.append(
+            "reuses one of them is worth more than an equally good one that does not."
+        )
+
+    return "\n".join(lines)
 
 
 def rag(knowledge_hits: list[dict], memory_hits: list[dict],
@@ -381,6 +651,19 @@ _COVERAGE_GAP_RE = re.compile(r"unaccounted-for atoms form:\s*(\S+)")
 _ATOM_IMBALANCE_RE = re.compile(
     r"atom count imbalance: product has (\d+) heavy atoms, reactants total (\d+)"
 )
+# Matches a gap fragment that's just 1-2 bare atom symbols with no ring
+# digits or brackets — the signature left behind by a misplaced ring-closure
+# digit (rule 6 in smiles_validity_rules): moving a digit off an exocyclic
+# atom drops exactly that atom (plus whatever was attached to it) from the
+# copied fragment, which surfaces here as a SMALL coverage gap rather than
+# as an invalid-SMILES failure, because both the intended and the mis-copied
+# string parse fine. Covers both aliphatic ("C", "N", "Cl") and aromatic
+# ("c", "n", "cn") atom symbols — _uncovered_fragment_smiles() emits real
+# canonical fragment SMILES, and on a heteroaromatic target the dropped
+# atoms are just as often lowercase ring atoms ("cn", "cncn") as they are
+# uppercase ones; a run against paroutes_n1_0 showed exactly this (gaps
+# reported as "cn", "c", "cncn") going unmatched by an uppercase-only regex.
+_SHORT_BARE_FRAGMENT_RE = re.compile(r"^([A-Za-z][a-z]?){1,2}$")
 
 
 def _coverage_gap_directive(reason: str) -> str | None:
@@ -395,17 +678,35 @@ def _coverage_gap_directive(reason: str) -> str | None:
     every stuck-on-repeat target observed so far (uspto_9/13/14 before a
     prior fix; uspto_3/7/11/16 after it) — and the model kept re-submitting
     the identical reactant set anyway. Naming the gap wasn't enough; this
-    spells out the edit."""
+    spells out the edit.
+
+    Originally only attached after an exact repeat (gating on the failure's
+    'repeats' field); current_mol_rejection_block() now attaches it to every
+    matching failure it shows, since the missing fragment/atom count is
+    known from the FIRST rejection — no reason to wait for a wasted retry.
+    Not yet isolated-run-validated at the new firing point (see the
+    _stale_limit/_repeat_limit tuning history in loop_mistral.py for why
+    that matters here)."""
     m = _COVERAGE_GAP_RE.search(reason)
     if m:
         frag = m.group(1)
-        return (
+        directive = (
             f"Your reactants are missing the fragment `{frag}` — either add a "
             f"reactant (or an extra equivalent of one you already listed, given "
             f"as its own separate entry) that supplies exactly that fragment, or "
             f"disconnect a different bond so `{frag}` isn't left over. Do not "
             f"resubmit the same reactant list unchanged."
         )
+        if _SHORT_BARE_FRAGMENT_RE.match(frag):
+            directive += (
+                f" A gap this small (`{frag}`, 1-2 bare atoms) is frequently NOT "
+                f"a missing reactant at all — it is the signature of a misplaced "
+                f"ring-closure digit when copying a fused-ring fragment from the "
+                f"target (see SMILES VALIDITY rule 6). Before adding anything new, "
+                f"re-check that every ring-closure digit in your reactant sits on "
+                f"the exact same atom it sat on in the target."
+            )
+        return directive
     m = _ATOM_IMBALANCE_RE.search(reason)
     if m:
         prod_n, react_n = int(m.group(1)), int(m.group(2))
@@ -450,12 +751,25 @@ def current_mol_rejection_block(mol_canon: str, failures: dict[str, list[dict]],
         "group, or reagent is NOT a new attempt. Break a DIFFERENT bond.",
         "```",
     ]
+    # Coverage/stoichiometry directives (see _coverage_gap_directive) are
+    # attached inline to every matching failure shown, not just ones that
+    # have already been repeated — the verifier already names the exact
+    # missing fragment or atom shortfall on the FIRST rejection, so there's
+    # no reason to withhold the concrete fix-it instruction until the model
+    # has wasted a retry re-submitting the identical set. This mirrors how
+    # the cycle-detection callout below already fires unconditionally rather
+    # than waiting for a repeat.
     for i, f in enumerate(shown, 1):
         line = f"  [{i}] reactants: {_reactants_display(f['reactants'])}  |  reason: {f['reason']}"
         n_rep = f.get("repeats", 0)
         if n_rep:
             line += f"  |  re-proposed {n_rep}x AFTER rejection — stop proposing this"
         lines.append(line)
+        reason_lower = f["reason"].lower()
+        if "invalid" not in reason_lower and "cycle detected" not in reason_lower:
+            directive = _coverage_gap_directive(f["reason"])
+            if directive:
+                lines.append(f"      → {directive}")
     lines.append("```")
 
     # Repeated INVALID SMILES is a different failure mode than a repeated bad
@@ -511,22 +825,6 @@ def current_mol_rejection_block(mol_canon: str, failures: dict[str, list[dict]],
             "Disconnect a genuinely different bond."
         )
 
-    # Generic coverage/stoichiometry repeat callout — see _coverage_gap_directive
-    # docstring for why this exists. Skips invalid-SMILES and cycle failures,
-    # which already get their own more specific callout above.
-    for f in shown:
-        if f.get("repeats", 0) < 1:
-            continue
-        reason_lower = f["reason"].lower()
-        if "invalid" in reason_lower or "cycle detected" in reason_lower:
-            continue
-        directive = _coverage_gap_directive(f["reason"])
-        if directive:
-            lines.append(
-                f"  You already re-submitted {_reactants_display(f['reactants'])} "
-                f"after this exact rejection. {directive}"
-            )
-
     n_distinct = len(deduped)
     if n_distinct >= 3:
         lines.append(
@@ -553,6 +851,10 @@ def build_system_prompt(flags: AblationFlags) -> str:
 
     parts.append(output_format(flags))
 
+    df = disconnection_format(flags)
+    if df:
+        parts.append(df)
+
     cr = coverage_rule(flags)
     if cr:
         parts.append(cr)
@@ -578,6 +880,9 @@ def build_user_prompt(
     failures: dict[str, list[dict]] | None = None,
     flags: AblationFlags | None = None,
     molecule_canon: str | None = None,
+    molecule_mapped: str | None = None,
+    ancestor_path: list[str] | None = None,
+    available: list[str] | None = None,
 ) -> str:
     """Dynamic content — changes every expansion call.
 
@@ -585,6 +890,12 @@ def build_user_prompt(
     replaces the global rejection_history for that expansion. The rejection block
     is placed HIGH (right after the expansion target) so it outranks the retrieved
     exemplars the policy would otherwise anchor on.
+
+    ancestor_path / available carry the route context (see route_context), placed
+    between the expansion target and the rejection block: both describe THIS
+    molecule, and both need to outrank the retrieved exemplars, but the ancestor
+    chain is what makes the cycle entries in the rejection block interpretable,
+    so it comes first.
     """
     if flags is None:
         flags = AblationFlags()
@@ -598,12 +909,27 @@ def build_user_prompt(
 
     # Explicit expansion target — must come early so the LLM doesn't anchor on the root target
     if molecule_canon is not None:
-        sections.append(
-            f"[MOLECULE TO EXPAND NOW]\n"
-            f"SMILES: {molecule_canon}\n"
+        lines = [
+            "[MOLECULE TO EXPAND NOW]",
+            f"SMILES: {molecule_canon}",
+        ]
+        # Atom-numbered form backs the bond-indexed path (see
+        # disconnection_format). Numbers are 1-based and correspond to
+        # break_bonds / caps keys exactly as written here.
+        if molecule_mapped and not flags.no_bond_disconnection:
+            lines.append(f"ATOM-NUMBERED FORM: {molecule_mapped}")
+        lines.append(
             f"Disconnect THIS molecule into its immediate reactants. "
             f"Your 'product' field must be exactly: {molecule_canon}"
         )
+        sections.append("\n".join(lines))
+
+    # Route context — ancestor chain + already-solved set. Above the rejection
+    # block because it is what makes that block's cycle entries interpretable:
+    # "X is an ancestor" only means something once the policy can see the chain.
+    rc = route_context(ancestor_path, available, flags)
+    if rc:
+        sections.append(rc)
 
     # Rejection history — placed BEFORE search state and RAG so the failed-region
     # signal has higher salience than the retrieved exemplars. Per-molecule fenced
